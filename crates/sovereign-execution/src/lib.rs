@@ -1,8 +1,3 @@
-pub mod file_adapter;
-pub use file_adapter::FileCreationAdapter;
-
-use sovereign_audit::authorization_receipt::{AuthorizationReceipt, ReceiptAuthenticationResult};
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileCreationOperation {
     pub path: String,
@@ -51,15 +46,4 @@ pub enum ExecutionError {
     ContentIntegrityMismatch,
     FilesystemFailure,
     ExecutionRejected,
-}
-
-pub trait GovernedExecutor {
-    fn execute(
-        &self,
-        receipt: &AuthorizationReceipt,
-        authentication: ReceiptAuthenticationResult,
-        governed_operation: &FileCreationOperation,
-        requested_operation: &FileCreationOperation,
-        content: &[u8],
-    ) -> Result<ExecutionReport, ExecutionError>;
 }
