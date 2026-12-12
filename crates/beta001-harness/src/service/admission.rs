@@ -242,6 +242,14 @@ impl ExecutionAdmissionGate {
 
         // 3. Receipt Integrity Validation
         receipt.validate_integrity()?;
+        let mut unsigned = req.clone();
+        unsigned.signature.clear();
+        crate::approval::verify_signed(
+            "SOVEREIGN_EXECUTION_KEY",
+            b"execution-v1",
+            &(&unsigned, receipt, &proposal),
+            &req.signature,
+        )?;
 
         // 4. Risk Context Binding Match
         if receipt.risk_context_id != risk_ctx.context_id {

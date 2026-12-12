@@ -74,6 +74,17 @@ fn build_governed_evidence_package(
         signature: "caller_sig_verified".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature =
+        support_scan::sign("execution-v1", &(&exec_req, &receipt, &signed_proposal));
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &receipt)
         .unwrap();
@@ -307,3 +318,5 @@ fn test_f012_004_worker_panic_fail_closed_and_rollback_integrity() {
     assert_eq!(receipt.initial_state_root, initial_root);
     assert_eq!(receipt.final_state_root, initial_root);
 }
+
+mod support_scan;

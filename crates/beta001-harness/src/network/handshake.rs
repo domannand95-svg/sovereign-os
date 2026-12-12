@@ -81,9 +81,7 @@ impl HandshakePayload {
             r.read_exact(&mut len_buf)
                 .map_err(|e| HandshakeError::IoError(e.to_string()))?;
             let len = u32::from_be_bytes(len_buf) as usize;
-            let mut buf = vec![0u8; len];
-            r.read_exact(&mut buf)
-                .map_err(|e| HandshakeError::IoError(e.to_string()))?;
+            let buf = bounded_bytes(r, len)?;
             String::from_utf8(buf).map_err(|e| HandshakeError::MalformedPayload(e.to_string()))
         }
 
@@ -162,4 +160,26 @@ impl HandshakeController {
             peer_transition_root: payload.transition_root.clone(),
         })
     }
+}
+
+fn bounded_bytes(reader: &mut impl Read, size: usize) -> Result<Vec<u8>, HandshakeError> {
+    if size > 16 * 1024 * 1024 {
+        return Err(HandshakeError::MalformedPayload("Field too large".into()));
+    }
+    let mut bytes = Vec::new();
+    reader
+        .take(size as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| HandshakeError::IoError(e.to_string()))?;
+    if bytes.len() != size {
+        return Err(HandshakeError::MalformedPayload("Incomplete field".into()));
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn field_length_is_bounded_and_short_reads_fail() {
+    assert!(bounded_bytes(&mut &b"abc"[..], 4).is_err());
+    assert!(bounded_bytes(&mut &b""[..], u32::MAX as usize).is_err());
+    assert_eq!(bounded_bytes(&mut &b"abc"[..], 3).unwrap(), b"abc");
 }

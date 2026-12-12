@@ -153,6 +153,19 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
         signature: "caller_sig_verified".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = approval_receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let approval_receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature = support_scan::sign(
+        "execution-v1",
+        &(&exec_req, &approval_receipt, &signed_proposal),
+    );
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &approval_receipt)
         .expect("Execution admission failed");
@@ -261,7 +274,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
     // -------------------------------------------------------------------------
     // Phase 9: Wire Protocol Replication to Replica (ADAM-014)
     // -------------------------------------------------------------------------
-    let wire_frame = StateReplicator::create_commit_wire_frame(1, &commit_payload);
+    let wire_frame = support_scan::signed_frame(1, &commit_payload);
 
     let mut network_buffer = Vec::new();
     wire_frame
@@ -342,3 +355,5 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
         Some(b"ACTIVE".to_vec())
     );
 }
+
+mod support_scan;

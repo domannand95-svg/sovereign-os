@@ -170,8 +170,9 @@ impl StorageEngine {
         }
 
         // Apply mutations to in-memory state tree
-        tree_guard.apply_raw_mutations(&payload.mutations);
-        let post_root = tree_guard.compute_state_root();
+        let mut staged = tree_guard.clone();
+        staged.apply_raw_mutations(&payload.mutations);
+        let post_root = staged.compute_state_root();
         if payload.post_state_root != post_root {
             return Err(EngineError::StateDivergence(format!(
                 "Post-state root mismatch: expected {}, tree {}",
@@ -182,6 +183,7 @@ impl StorageEngine {
         // Persist frame with durability guarantee
         let ack = writer_guard.append(sequence_tick, payload.clone())?;
 
+        *tree_guard = staged;
         *tick_guard = sequence_tick;
         *trans_guard = payload.transition_root;
 

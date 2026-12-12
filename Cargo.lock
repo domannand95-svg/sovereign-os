@@ -106,6 +106,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "chrono",
+ "ed25519-dalek",
  "git2",
  "hex",
  "jsonschema",

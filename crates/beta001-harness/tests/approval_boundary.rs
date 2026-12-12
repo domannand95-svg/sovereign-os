@@ -5,17 +5,20 @@
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt, ApprovalValidationError};
 
+mod support_scan;
 fn valid_base_receipt() -> ApprovalReceipt {
-    ApprovalReceipt {
+    let mut value = ApprovalReceipt {
         receipt_id: "receipt-010-c-001".to_string(),
         proposal_id: "prop-010-b-test".to_string(),
         risk_context_id: "risk-ctx-prop-010-b-test".to_string(),
         approver_identity: "governance-node-alpha".to_string(),
         approval_level: ApprovalLevel::Governance,
         timestamp: "2026-08-24T01:00:00Z".to_string(),
-        expiration_timestamp: "2026-08-24T23:59:59Z".to_string(),
-        signature: "crypto-signature-abc".to_string(),
-    }
+        expiration_timestamp: "2099-08-24T23:59:59Z".to_string(),
+        signature: String::new(),
+    };
+    value.signature = support_scan::sign("approval-v1", &value);
+    value
 }
 
 #[test]

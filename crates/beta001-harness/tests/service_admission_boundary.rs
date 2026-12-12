@@ -14,6 +14,7 @@ use beta001_harness::service_contract::{
 };
 use chrono::Utc;
 
+mod support_scan;
 fn sample_proposal_request(op: ProposedOperation) -> ProposalRequest {
     ProposalRequest {
         schema_version: SchemaVersionV1,
@@ -81,6 +82,14 @@ fn test_c011_proposal_not_found_in_gate() {
         timestamp: Utc::now(),
     };
 
+    let mut receipt = receipt;
+    let mut exec_req = exec_req;
+    if let Some((proposal, _)) = prop_gate.get_admitted(exec_req.proposal_id.as_str()) {
+        receipt.signature.clear();
+        receipt.signature = support_scan::sign("approval-v1", &receipt);
+        exec_req.signature.clear();
+        exec_req.signature = support_scan::sign("execution-v1", &(&exec_req, &receipt, &proposal));
+    }
     let result = exec_gate.admit_execution(&exec_req, &prop_gate, &receipt);
     assert_eq!(result, Err(AdmissionError::ProposalNotFound));
 }
@@ -118,6 +127,14 @@ fn test_c011_004_relational_mismatch_rejected() {
         timestamp: Utc::now(),
     };
 
+    let mut receipt = receipt;
+    let mut exec_req = exec_req;
+    if let Some((proposal, _)) = prop_gate.get_admitted(exec_req.proposal_id.as_str()) {
+        receipt.signature.clear();
+        receipt.signature = support_scan::sign("approval-v1", &receipt);
+        exec_req.signature.clear();
+        exec_req.signature = support_scan::sign("execution-v1", &(&exec_req, &receipt, &proposal));
+    }
     let result = exec_gate.admit_execution(&exec_req, &prop_gate, &receipt);
     assert!(matches!(result, Err(AdmissionError::RelationalMismatch(_))));
 }
@@ -152,6 +169,14 @@ fn test_c011_005_risk_context_mismatch_rejected() {
         timestamp: Utc::now(),
     };
 
+    let mut receipt = receipt;
+    let mut exec_req = exec_req;
+    if let Some((proposal, _)) = prop_gate.get_admitted(exec_req.proposal_id.as_str()) {
+        receipt.signature.clear();
+        receipt.signature = support_scan::sign("approval-v1", &receipt);
+        exec_req.signature.clear();
+        exec_req.signature = support_scan::sign("execution-v1", &(&exec_req, &receipt, &proposal));
+    }
     let result = exec_gate.admit_execution(&exec_req, &prop_gate, &receipt);
     assert_eq!(result, Err(AdmissionError::RiskContextMismatch));
 }
@@ -190,6 +215,14 @@ fn test_c011_006_insufficient_approval_scope_rejected() {
         timestamp: Utc::now(),
     };
 
+    let mut receipt = receipt;
+    let mut exec_req = exec_req;
+    if let Some((proposal, _)) = prop_gate.get_admitted(exec_req.proposal_id.as_str()) {
+        receipt.signature.clear();
+        receipt.signature = support_scan::sign("approval-v1", &receipt);
+        exec_req.signature.clear();
+        exec_req.signature = support_scan::sign("execution-v1", &(&exec_req, &receipt, &proposal));
+    }
     let result = exec_gate.admit_execution(&exec_req, &prop_gate, &receipt);
     assert_eq!(result, Err(AdmissionError::InsufficientApprovalScope));
 }
@@ -227,6 +260,19 @@ fn test_c011_007_to_010_atomic_claim_and_anti_replay_lockout() {
         timestamp: Utc::now(),
     };
 
+    let mut receipt = receipt;
+    let mut exec_req = exec_req;
+    if let Some((proposal, _)) = prop_gate.get_admitted(exec_req.proposal_id.as_str()) {
+        receipt.signature.clear();
+        receipt.signature = support_scan::sign("approval-v1", &receipt);
+        exec_req.signature.clear();
+        exec_req.signature = support_scan::sign("execution-v1", &(&exec_req, &receipt, &proposal));
+    }
+    let mut altered = exec_req.clone();
+    altered.caller_identity.push_str("-other");
+    assert!(exec_gate
+        .admit_execution(&altered, &prop_gate, &receipt)
+        .is_err());
     // First execution claim must succeed with pre-dispatch state
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &receipt)

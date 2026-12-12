@@ -89,6 +89,26 @@ impl StateReplicator {
         WireFrame::new(WireMessageType::CommitFrame, sequence_tick, payload_bytes)
     }
 
+    /// Sign only with the primary key held outside the replica.
+    pub fn signed_commit(
+        cluster: &str,
+        key: &ed25519_dalek::SigningKey,
+        tick: u64,
+        payload: &CommitRecordPayload,
+    ) -> WireFrame {
+        use ed25519_dalek::Signer;
+        let body = payload.encode_canonical();
+        let mut message = b"replication-v1\0".to_vec();
+        serde_json::to_writer(
+            &mut message,
+            &(cluster, tick, blake3::hash(&body).to_hex().as_str()),
+        )
+        .expect("serializing primitive values");
+        let mut signed = key.sign(&message).to_bytes().to_vec();
+        signed.extend_from_slice(&body);
+        WireFrame::new(WireMessageType::CommitFrame, tick, signed)
+    }
+
     /// Ingests an incoming WireFrame into the local replica StorageEngine with strict replay protection.
     pub fn ingest_replicated_frame(
         engine: &StorageEngine,
@@ -117,7 +137,32 @@ impl StateReplicator {
         }
 
         // 3. Decode payload & commit to replica storage engine
-        let payload = CommitRecordPayload::decode_canonical(frame.payload.as_slice())?;
+        // The primary signs the canonical commit and tick for this cluster.
+        // A legacy handshake or frame checksum grants no write authority.
+        let denied = || FrameError::MalformedPayload("Primary authentication required".into());
+        let cluster = std::env::var("SOVEREIGN_REPLICA_CLUSTER").map_err(|_| denied())?;
+        if cluster.trim().is_empty()
+            || frame.payload.len() < 64
+            || frame.payload.len() > 16 * 1024 * 1024
+        {
+            return Err(denied().into());
+        }
+        let (signature, body) = frame.payload.split_at(64);
+        crate::approval::verify_signed(
+            "SOVEREIGN_PRIMARY_KEY",
+            b"replication-v1",
+            &(
+                cluster,
+                frame.sequence_tick,
+                blake3::hash(body).to_hex().as_str(),
+            ),
+            &hex::encode(signature),
+        )
+        .map_err(|_| denied())?;
+        let payload = CommitRecordPayload::decode_canonical(body)?;
+        if payload.encode_canonical() != body {
+            return Err(denied().into());
+        }
         let ack = engine.commit_record(frame.sequence_tick, payload)?;
 
         Ok(ack)

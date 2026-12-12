@@ -350,6 +350,19 @@ fn test_ds_b2_009_and_010_governed_dispatch_and_idempotent_replay() {
         signature: "caller_sig_ds".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = approval_receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let approval_receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature = support_scan::sign(
+        "execution-v1",
+        &(&exec_req, &approval_receipt, &signed_proposal),
+    );
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &approval_receipt)
         .unwrap();
@@ -447,3 +460,5 @@ fn test_live_harness_governed_execution() {
 
     assert_eq!(candidate.target_key, "agent-test/deepseek-result");
 }
+
+mod support_scan;

@@ -42,6 +42,9 @@ fn setup_fixtures(
         signature: "valid-signature".to_string(),
     };
 
+    let mut receipt = receipt;
+    receipt.signature.clear();
+    receipt.signature = support_scan::sign("approval-v1", &receipt);
     (prop, ctx, receipt)
 }
 
@@ -110,3 +113,5 @@ fn test_e010_d_004_proposal_mismatch_rejected() {
         Err(AdapterIsolationError::ProposalMismatch)
     );
 }
+
+mod support_scan;

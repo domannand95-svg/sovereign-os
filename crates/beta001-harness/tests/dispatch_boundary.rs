@@ -69,6 +69,17 @@ fn create_valid_evidence_package() -> ServiceEvidencePackage {
         signature: "caller_sig_xyz".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature =
+        support_scan::sign("execution-v1", &(&exec_req, &receipt, &signed_proposal));
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &receipt)
         .unwrap();
@@ -257,3 +268,5 @@ fn test_b012_007_worker_execution_purity() {
     assert_eq!(tree.len(), 0);
     assert_eq!(tree.revision(), 0);
 }
+
+mod support_scan;
