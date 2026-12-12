@@ -294,7 +294,7 @@ impl StorageEngine {
     fn discover_latest_verified_snapshot(
         dir: &Path,
     ) -> Result<(StateTree, Option<SnapshotManifest>), EngineError> {
-        let mut candidates = Vec::new();
+        let mut best: Option<(StateTree, SnapshotManifest)> = None;
 
         if dir.exists() {
             let entries = fs::read_dir(dir).map_err(|e| EngineError::IoError(e.to_string()))?;
@@ -303,21 +303,18 @@ impl StorageEngine {
                 let path = entry.path();
                 if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("snap") {
                     if let Ok((tree, manifest)) = StateSnapshot::load_and_verify(&path) {
-                        candidates.push((
-                            manifest.sequence_tick,
-                            manifest.revision,
-                            tree,
-                            manifest,
-                        ));
+                        if best.as_ref().is_none_or(|(_, prev)| {
+                            (manifest.sequence_tick, manifest.revision)
+                                >= (prev.sequence_tick, prev.revision)
+                        }) {
+                            best = Some((tree, manifest));
+                        }
                     }
                 }
             }
         }
 
-        if let Some((_, _, best_tree, best_manifest)) = candidates
-            .into_iter()
-            .max_by_key(|(tick, rev, _, _)| (*tick, *rev))
-        {
+        if let Some((best_tree, best_manifest)) = best {
             Ok((best_tree, Some(best_manifest)))
         } else {
             Ok((StateTree::new(), None))

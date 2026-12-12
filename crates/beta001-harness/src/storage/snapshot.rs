@@ -10,6 +10,20 @@ use std::path::{Path, PathBuf};
 
 use crate::state::StateTree;
 
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FIELD: usize = 16 * 1024 * 1024;
+const MAX_ENTRIES: u64 = 1_000_000;
+fn invalid_size() -> SnapshotError {
+    SnapshotError::MalformedPayload("Invalid snapshot size or count".into())
+}
+fn field(r: &mut &[u8], size: usize) -> Result<Vec<u8>, SnapshotError> {
+    if size > MAX_FIELD || size > r.len() {
+        return Err(invalid_size());
+    }
+    let (value, rest) = r.split_at(size);
+    *r = rest;
+    Ok(value.to_vec())
+}
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"SOVSNAP1";
 pub const SNAPSHOT_FORMAT_VERSION_V1: u16 = 1;
 pub const SNAPSHOT_DOMAIN_TAG: &str = "SOVEREIGN_OS:STATE_SNAPSHOT:v1";
@@ -125,9 +139,22 @@ impl StateSnapshot {
         let state_root = tree.compute_state_root();
         let entry_count = tree.len() as u64;
 
+        if state_root.len() > MAX_FIELD
+            || transition_root.len() > MAX_FIELD
+            || entry_count > MAX_ENTRIES
+        {
+            return Err(invalid_size());
+        }
+        let available = MAX_BYTES - 74 - state_root.len() - transition_root.len();
         // 1. Serialize canonical lexicographically sorted key-value pairs
         let mut entries_payload = Vec::new();
         for (k, v) in tree.entries() {
+            if k.len() > MAX_FIELD
+                || v.len() > MAX_FIELD
+                || entries_payload.len() + 8 + k.len() + v.len() > available
+            {
+                return Err(invalid_size());
+            }
             entries_payload.extend_from_slice(&(k.len() as u32).to_be_bytes());
             entries_payload.extend_from_slice(k);
             entries_payload.extend_from_slice(&(v.len() as u32).to_be_bytes());
@@ -210,8 +237,24 @@ impl StateSnapshot {
         path: impl AsRef<Path>,
     ) -> Result<(StateTree, SnapshotManifest), SnapshotError> {
         let path_buf: PathBuf = path.as_ref().to_path_buf();
-        let mut file = File::open(&path_buf).map_err(|e| SnapshotError::IoError(e.to_string()))?;
-
+        let io = |e: std::io::Error| SnapshotError::IoError(e.to_string());
+        if !std::fs::symlink_metadata(&path_buf).map_err(io)?.is_file() {
+            return Err(invalid_size());
+        }
+        let handle = File::open(&path_buf).map_err(io)?;
+        let meta = handle.metadata().map_err(io)?;
+        if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
+            return Err(invalid_size());
+        }
+        let mut data = Vec::new();
+        handle
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut data)
+            .map_err(io)?;
+        if data.len() > MAX_BYTES {
+            return Err(invalid_size());
+        }
+        let mut file = data.as_slice();
         let mut magic = [0u8; 8];
         file.read_exact(&mut magic)
             .map_err(|e| SnapshotError::IoError(e.to_string()))?;
@@ -237,14 +280,12 @@ impl StateSnapshot {
             .map_err(|e| SnapshotError::IoError(e.to_string()))?;
         let revision = u64::from_be_bytes(rev_buf);
 
-        fn read_string(r: &mut impl Read) -> Result<String, SnapshotError> {
+        fn read_string(r: &mut &[u8]) -> Result<String, SnapshotError> {
             let mut len_buf = [0u8; 4];
             r.read_exact(&mut len_buf)
                 .map_err(|e| SnapshotError::IoError(e.to_string()))?;
             let len = u32::from_be_bytes(len_buf) as usize;
-            let mut buf = vec![0u8; len];
-            r.read_exact(&mut buf)
-                .map_err(|e| SnapshotError::IoError(e.to_string()))?;
+            let buf = field(r, len)?;
             String::from_utf8(buf).map_err(|e| SnapshotError::MalformedPayload(e.to_string()))
         }
 
@@ -256,6 +297,9 @@ impl StateSnapshot {
             .map_err(|e| SnapshotError::IoError(e.to_string()))?;
         let entry_count = u64::from_be_bytes(count_buf);
 
+        if entry_count > MAX_ENTRIES || entry_count > (file.len().saturating_sub(32) / 8) as u64 {
+            return Err(invalid_size());
+        }
         let mut records = BTreeMap::new();
         let mut entries_payload = Vec::new();
 
@@ -264,10 +308,7 @@ impl StateSnapshot {
             file.read_exact(&mut k_len_buf)
                 .map_err(|e| SnapshotError::IoError(e.to_string()))?;
             let k_len = u32::from_be_bytes(k_len_buf) as usize;
-            let mut k = vec![0u8; k_len];
-            file.read_exact(&mut k)
-                .map_err(|e| SnapshotError::IoError(e.to_string()))?;
-
+            let k = field(&mut file, k_len)?;
             entries_payload.extend_from_slice(&k_len_buf);
             entries_payload.extend_from_slice(&k);
 
@@ -275,10 +316,7 @@ impl StateSnapshot {
             file.read_exact(&mut v_len_buf)
                 .map_err(|e| SnapshotError::IoError(e.to_string()))?;
             let v_len = u32::from_be_bytes(v_len_buf) as usize;
-            let mut v = vec![0u8; v_len];
-            file.read_exact(&mut v)
-                .map_err(|e| SnapshotError::IoError(e.to_string()))?;
-
+            let v = field(&mut file, v_len)?;
             entries_payload.extend_from_slice(&v_len_buf);
             entries_payload.extend_from_slice(&v);
 
@@ -289,6 +327,9 @@ impl StateSnapshot {
         file.read_exact(&mut checksum)
             .map_err(|e| SnapshotError::IoError(e.to_string()))?;
 
+        if !file.is_empty() {
+            return Err(invalid_size());
+        }
         // 1. Verify cryptographic checksum
         let expected_checksum = Self::compute_checksum(
             sequence_tick,

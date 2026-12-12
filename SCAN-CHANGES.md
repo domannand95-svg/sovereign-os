@@ -49,3 +49,5 @@ individual nested fields and signed replication payloads at 16 MiB and mutation
 counts at 65,536. Changes are staged on a cloned tree before persistence.
 No live provider, operational key management, distributed failover or physical
 durability qualification is included.
+
+Beta startup limits each binary snapshot to 64 MiB, each field to 16 MiB and entry count to one million. Discovery keeps the best verified candidate. Beta compaction prunes history, so this path still requires trusted local snapshot storage. Its checksum cannot establish provenance.
