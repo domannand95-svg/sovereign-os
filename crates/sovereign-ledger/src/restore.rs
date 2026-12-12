@@ -119,6 +119,7 @@ where
     };
     let mut validation_fallback = None;
     let mut selected = None;
+    let replayer = LedgerStateReplayer::new(mapper);
 
     for candidate in discovery.candidates {
         validation.candidates_checked += 1;
@@ -159,6 +160,23 @@ where
                 .get_or_insert(FallbackReason::StateRootMismatch { lsn: candidate.lsn });
             continue;
         }
+        // An internally consistent snapshot is only a cache. Compare against
+        // the committed prefix before selecting it, even at the exact tail.
+        let mut prefix = StateVector::new();
+        let mut records =
+            ReplayIterator::bootstrap(config.clone(), Lsn(0)).map_err(RestorationError::Ledger)?;
+        let replay = replayer
+            .replay_through(&mut records, &mut prefix, Some(candidate.lsn))
+            .map_err(map_replay_error)?;
+        if replay.final_lsn != Some(candidate.lsn) || prefix != state {
+            validation.rejections.push(RejectedSnapshot {
+                lsn: Some(candidate.lsn),
+                reason: RejectionReason::RootMismatch,
+            });
+            validation_fallback
+                .get_or_insert(FallbackReason::StateRootMismatch { lsn: candidate.lsn });
+            break;
+        }
         validation.root_valid += 1;
         validation.selected = Some(candidate.lsn);
         selected = Some((candidate.lsn, state));
@@ -188,7 +206,6 @@ where
 
         let mut records = ReplayIterator::from_checkpoint_lsn(config.clone(), checkpoint_lsn)
             .map_err(RestorationError::Ledger)?;
-        let replayer = LedgerStateReplayer::new(mapper);
         let summary = replayer
             .replay(&mut records, &mut state)
             .map_err(map_replay_error)?;
@@ -225,7 +242,6 @@ where
     let mut state = StateVector::new();
     let mut records =
         ReplayIterator::bootstrap(config.clone(), Lsn(0)).map_err(RestorationError::Ledger)?;
-    let replayer = LedgerStateReplayer::new(mapper);
     let summary = replayer
         .replay(&mut records, &mut state)
         .map_err(map_replay_error)?;

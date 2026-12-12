@@ -8,7 +8,7 @@ use crate::{
 };
 use sovereign_core_asm::state::StateVector;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -92,6 +92,9 @@ impl LedgerSnapshotManager {
         config.validate()?;
         fs::create_dir_all(&config.storage_root).map_err(|_| LedgerError::WriteViolation)?;
 
+        if payload.len() > 64 * 1024 * 1024 - SNAPSHOT_HEADER_LEN - SNAPSHOT_CHECKSUM_LEN {
+            return Err(LedgerError::StorageExhausted);
+        }
         let payload_len: u32 = payload
             .len()
             .try_into()
@@ -184,15 +187,7 @@ impl LedgerSnapshotManager {
             .storage_root
             .join(format!("{:016x}.snap", associated_lsn.get()));
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .open(&path)
-            .map_err(|_| LedgerError::SegmentCorrupted)?;
-
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
-            .map_err(|_| LedgerError::SegmentCorrupted)?;
-
+        let bytes = crate::witness::bounded(&path, 64 * 1024 * 1024)?;
         let is_versioned = bytes.starts_with(&SNAPSHOT_MAGIC);
         let (format_version, header_len, lsn_range, root_range, payload_len_range) = if is_versioned
         {
@@ -296,6 +291,8 @@ pub fn snapshot_candidates_descending(
     }
 
     let mut discovery = SnapshotDiscovery::new();
+    let mut remaining = 128 * 1024 * 1024usize;
+    let mut retained = remaining;
     let entries = fs::read_dir(&config.storage_root).map_err(|_| LedgerError::SegmentCorrupted)?;
 
     for entry in entries {
@@ -341,8 +338,10 @@ pub fn snapshot_candidates_descending(
             }
         };
 
-        let embedded_lsn = match fs::read(&path) {
+        // Bound both each read and the total retained snapshot payload.
+        let embedded_lsn = match crate::witness::bounded(&path, remaining.min(64 * 1024 * 1024)) {
             Ok(bytes) => {
+                remaining -= bytes.len();
                 let lsn_bytes = if bytes.starts_with(&SNAPSHOT_MAGIC) {
                     bytes.get(8..16)
                 } else {
@@ -373,11 +372,15 @@ pub fn snapshot_candidates_descending(
         }
 
         match LedgerSnapshotManager::read_snapshot(config, lsn) {
-            Ok((header, payload)) => discovery.candidates.push(SnapshotCandidate {
-                lsn,
-                header,
-                payload,
-            }),
+            Ok((header, payload)) if payload.len() <= retained => {
+                retained -= payload.len();
+                discovery.candidates.push(SnapshotCandidate {
+                    lsn,
+                    header,
+                    payload,
+                });
+            }
+            Ok(_) => return Err(LedgerError::SegmentCorrupted),
             Err(LedgerError::UnsupportedVersion) => {
                 discovery.rejected.push(RejectedSnapshot {
                     lsn: Some(lsn),

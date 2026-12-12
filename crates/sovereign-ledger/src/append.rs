@@ -92,6 +92,8 @@ impl LedgerAppendEngine {
         let written = record.encode_into(&mut encoded)?;
         encoded.truncate(written);
 
+        crate::witness::require_count(&self.config, assigned_lsn.get())?;
+        let mut witnessed = false;
         LedgerSegment::publish_atomic_record(
             &self.config.storage_root,
             assigned_lsn,
@@ -100,13 +102,26 @@ impl LedgerAppendEngine {
             |stage| {
                 observer(match stage {
                     AtomicPublishStage::PendingSynced => AppendCommitStage::PendingSynced,
-                    AtomicPublishStage::Published => AppendCommitStage::Published,
-                    AtomicPublishStage::Durable => AppendCommitStage::Durable,
+                    AtomicPublishStage::Published => {
+                        // Publish the independently stored commitment before signaling
+                        // logical publication. A crash in the gap requires reconciliation.
+                        witnessed =
+                            crate::witness::commit(&self.config, assigned_lsn, &encoded).is_ok();
+                        if !witnessed {
+                            return;
+                        }
+                        AppendCommitStage::Published
+                    }
+                    AtomicPublishStage::Durable => return,
                 });
             },
         )?;
 
+        if !witnessed {
+            return Err(LedgerError::CommitAmbiguous);
+        }
         self.next_lsn = assigned_lsn.next()?;
+        observer(AppendCommitStage::Durable);
         Ok(assigned_lsn)
     }
 

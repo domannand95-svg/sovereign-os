@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct RecordCursor {
+    config: LedgerConfig,
     data: Vec<u8>,
     offset: usize,
     expected_lsn: Lsn,
@@ -22,7 +23,8 @@ impl RecordCursor {
         expected_lsn: Lsn,
     ) -> Result<Self, LedgerError> {
         Ok(Self {
-            data: fs::read(path).map_err(|_| LedgerError::SegmentCorrupted)?,
+            config: config.clone(),
+            data: crate::witness::bounded(path, config.max_segment_size)?,
             offset: 0,
             expected_lsn,
             max_record_payload_size: config.max_record_payload_size,
@@ -69,6 +71,14 @@ impl RecordCursor {
                 if record.lsn != self.expected_lsn {
                     self.terminated = true;
                     return Some(Err(LedgerError::LsnSequenceGap));
+                }
+                if let Err(e) = crate::witness::verify(
+                    &self.config,
+                    record.lsn,
+                    &self.data[self.offset..record_end],
+                ) {
+                    self.terminated = true;
+                    return Some(Err(e));
                 }
                 self.offset = record_end;
                 self.expected_lsn = match record.lsn.next() {
