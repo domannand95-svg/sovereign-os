@@ -288,3 +288,27 @@ fn unauthenticated_or_divergent_commit_never_mutates_live_state() {
     assert_eq!(root, engine.current_state_root());
     assert_eq!(0, engine.current_sequence_tick());
 }
+
+#[test]
+fn os9_primary_alone_cannot_admit() {
+    let dir = tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path(), SyncPolicy::FsyncOnCommit).unwrap();
+    let payload = build_payload(
+        "exe_os9",
+        &StateTree::new(),
+        &compute_genesis_transition_root(),
+        vec![StateMutation::put(b"key", b"value")],
+    );
+    let frame = signed_frame(1, &payload);
+    let log = dir.path().join("commit.log");
+    let before = std::fs::read(&log).unwrap();
+    let result = StateReplicator::ingest_replicated_frame(&engine, &frame);
+    println!(
+        "primary only: {result:?} tick={} unchanged={}",
+        engine.current_sequence_tick(),
+        before == std::fs::read(&log).unwrap()
+    );
+    assert!(result.is_err(), "primary signature alone must not admit");
+    assert_eq!(engine.current_sequence_tick(), 0);
+    assert_eq!(before, std::fs::read(log).unwrap());
+}
