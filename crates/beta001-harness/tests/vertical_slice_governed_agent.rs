@@ -19,7 +19,7 @@ use beta001_harness::dispatch::{
     ExecutionReceiptStore, TerminalExecutionStatus, TransactionOrchestrator, WorkerError,
 };
 use beta001_harness::network::{
-    HandshakeController, HandshakePayload, StateReplicator, WireFrame, WireMessageType,
+    HandshakeController, HandshakePayload, WireFrame, WireMessageType,
     DEFAULT_MAX_WIRE_PAYLOAD_BYTES, HANDSHAKE_PROTOCOL_VERSION_V1,
 };
 use beta001_harness::service::admission::{ExecutionAdmissionGate, ProposalAdmissionGate};
@@ -286,8 +286,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
             .expect("Wire frame read failed");
     assert_eq!(decoded_frame.msg_type, WireMessageType::CommitFrame);
 
-    StateReplicator::ingest_replicated_frame(&replica_engine, &decoded_frame)
-        .expect("Replication ingest failed");
+    support_session::ingest(&replica_engine, &decoded_frame).expect("Replication ingest failed");
 
     // -------------------------------------------------------------------------
     // Phase 10: Multi-Node Convergence & Merkle Lineage Verification
@@ -357,3 +356,5 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
 }
 
 mod support_scan;
+
+mod support_session;

@@ -18,7 +18,7 @@ use beta001_harness::dispatch::{
     DeterministicDispatcher, DeterministicExecutionContext, DeterministicWorker,
     ExecutionReceiptStore, TerminalExecutionStatus, TransactionOrchestrator, WorkerError,
 };
-use beta001_harness::network::{ReplicationError, StateReplicator};
+use beta001_harness::network::ReplicationError;
 use beta001_harness::service::admission::{ExecutionAdmissionGate, ProposalAdmissionGate};
 use beta001_harness::service::client::{AuthenticatedClientContext, ClientSanitizer};
 use beta001_harness::service::evidence::ServiceEvidencePackage;
@@ -303,11 +303,11 @@ fn test_adv_vs_004_wire_replication_rejects_replay_and_sequence_gaps() {
     let frame_seq_1 = support_scan::signed_frame(1, &payload);
 
     // Initial ingestion succeeds
-    StateReplicator::ingest_replicated_frame(&engine, &frame_seq_1).unwrap();
+    support_session::ingest(&engine, &frame_seq_1).unwrap();
     assert_eq!(engine.current_sequence_tick(), 1);
 
     // Attack 1: Replay duplicate tick 1
-    let replay_res = StateReplicator::ingest_replicated_frame(&engine, &frame_seq_1);
+    let replay_res = support_session::ingest(&engine, &frame_seq_1);
     assert!(matches!(
         replay_res,
         Err(ReplicationError::ReplayDetected {
@@ -318,7 +318,7 @@ fn test_adv_vs_004_wire_replication_rejects_replay_and_sequence_gaps() {
 
     // Attack 2: Out of order sequence gap (Tick 5 instead of 2)
     let frame_gap = support_scan::signed_frame(5, &payload);
-    let gap_res = StateReplicator::ingest_replicated_frame(&engine, &frame_gap);
+    let gap_res = support_session::ingest(&engine, &frame_gap);
     assert!(matches!(
         gap_res,
         Err(ReplicationError::SequenceGapDetected {
@@ -420,3 +420,5 @@ fn test_adv_vs_005_storage_corruption_fails_closed_on_recovery() {
 }
 
 mod support_scan;
+
+mod support_session;

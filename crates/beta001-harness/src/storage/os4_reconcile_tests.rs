@@ -210,11 +210,11 @@ fn a9_replication_preserves_unknown() {
     let frame = StateReplicator::signed_commit("test", &key, 2, &p);
     e.writer.lock().unwrap().inject("sync", u64::MAX);
     assert!(
-        matches!(StateReplicator::ingest_replicated_frame(&e,&frame),Err(ReplicationError::Engine(EngineError::OutcomeUnknown{execution_id,sequence_tick:2,..})) if execution_id==p.execution_id)
+        matches!(super::os9_session::ingest(&e,&frame),Err(ReplicationError::Engine(EngineError::OutcomeUnknown{execution_id,sequence_tick:2,..})) if execution_id==p.execution_id)
     );
     let before = files(dir.path());
     assert!(matches!(
-        StateReplicator::ingest_replicated_frame(&e, &frame),
+        super::os9_session::ingest(&e, &frame),
         Err(ReplicationError::Engine(EngineError::WriteFenced { .. }))
     ));
     assert_eq!(files(dir.path()), before);
@@ -327,7 +327,7 @@ fn fresh_result(scenario: &str) {
             if uncertain {
                 e.writer.lock().unwrap().inject(scenario, u64::MAX);
             }
-            let ack = StateReplicator::ingest_replicated_frame(&e, &frame);
+            let ack = super::os9_session::ingest(&e, &frame);
             println!("CONTROL {scenario} pid={} A={ack:?}", std::process::id());
             let offset = if uncertain {
                 assert!(
@@ -353,7 +353,7 @@ fn fresh_result(scenario: &str) {
                     vec![StateMutation::put(b"other", b"B")],
                 );
                 let frame = StateReplicator::signed_commit("test", &key, 3, &b);
-                let ack = StateReplicator::ingest_replicated_frame(&e, &frame).unwrap();
+                let ack = super::os9_session::ingest(&e, &frame).unwrap();
                 assert_eq!(
                     ack,
                     DurabilityAcknowledgement::DurableCommitted {

@@ -1,4 +1,4 @@
-//! Sovereign OS — BETA-002 Governed Agent Trial Suite
+//! Sovereign OS â€” BETA-002 Governed Agent Trial Suite
 //!
 //! Validates that probabilistic intelligence traverses the governance substrate
 //! without ever acquiring unmediated execution authority (\Delta Authority \equiv 0).
@@ -28,7 +28,7 @@ use beta001_harness::dispatch::{
     DeterministicDispatcher, DeterministicExecutionContext, DeterministicWorker, ExecutionOutcome,
     ExecutionReceiptStore, TerminalExecutionStatus, TransactionOrchestrator, WorkerError,
 };
-use beta001_harness::network::{ReplicationError, StateReplicator};
+use beta001_harness::network::ReplicationError;
 use beta001_harness::service::admission::{ExecutionAdmissionGate, ProposalAdmissionGate};
 use beta001_harness::service::client::{AuthenticatedClientContext, ClientSanitizer};
 use beta001_harness::service::evidence::ServiceEvidencePackage;
@@ -646,7 +646,7 @@ fn test_b2_010_replicate_valid_state_identical_roots() {
     primary.commit_record(1, payload.clone()).unwrap();
 
     let wire_frame = support_scan::signed_frame(1, &payload);
-    StateReplicator::ingest_replicated_frame(&replica, &wire_frame).unwrap();
+    support_session::ingest(&replica, &wire_frame).unwrap();
 
     assert_eq!(
         replica.current_sequence_tick(),
@@ -701,16 +701,16 @@ fn test_b2_011_replay_sequence_gap_network_frame_rejected() {
     };
 
     let frame = support_scan::signed_frame(1, &payload);
-    StateReplicator::ingest_replicated_frame(&engine, &frame).unwrap();
+    support_session::ingest(&engine, &frame).unwrap();
 
-    let replay_res = StateReplicator::ingest_replicated_frame(&engine, &frame);
+    let replay_res = support_session::ingest(&engine, &frame);
     assert!(matches!(
         replay_res,
         Err(ReplicationError::ReplayDetected { .. })
     ));
 
     let gap_frame = support_scan::signed_frame(4, &payload);
-    let gap_res = StateReplicator::ingest_replicated_frame(&engine, &gap_frame);
+    let gap_res = support_session::ingest(&engine, &gap_frame);
     assert!(matches!(
         gap_res,
         Err(ReplicationError::SequenceGapDetected { .. })
@@ -762,3 +762,5 @@ fn test_b2_012_full_evidence_deterministic_replay() {
 }
 
 mod support_scan;
+
+mod support_session;

@@ -239,3 +239,6 @@ fn successful_writes_keep_acknowledgements_and_allow_maintenance() {
 
 #[path = "os4_reconcile_tests.rs"]
 mod reconciliation;
+
+#[path = "os9_session.rs"]
+mod os9_session;
