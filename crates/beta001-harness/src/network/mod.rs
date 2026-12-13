@@ -1,8 +1,14 @@
 //! ADAM-014 Minimal Viable Networking & Inter-Node State Synchronization
 
 pub mod handshake;
+#[cfg(test)]
+pub(crate) mod probe;
 pub mod replication;
+mod session;
 pub mod wire;
+pub use session::{
+    PeerChallenge, ReplicationConnection, ReplicationReceiver, SessionError, VerifiedSession,
+};
 
 pub use handshake::{
     HandshakeController, HandshakeError, HandshakePayload, HandshakeSession,

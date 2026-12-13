@@ -17,6 +17,7 @@ jsonschema = "0.59"
 blake3 = "1.5"
 hex = "0.4"
 tempfile = "3"
+getrandom = "0.4.3"
 git2 = "0.21"
 reqwest = { version = "0.13", features = ["blocking", "json"] }
 sovereign-policy = { version = "0.1.0", path = "../sovereign-policy" }

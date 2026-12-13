@@ -77,7 +77,7 @@ pub(crate) fn verify_signed<T: Serialize>(
     verify_with_key(&key, domain, value, signature)
 }
 
-fn verify_with_key<T: Serialize>(
+pub(crate) fn verify_with_key<T: Serialize>(
     key: &str,
     domain: &[u8],
     value: &T,
