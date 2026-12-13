@@ -6,7 +6,7 @@
 #[path = "reconcile.rs"]
 mod reconciliation;
 use crate::service_contract::ExecutionId;
-pub use reconciliation::Reconciliation;
+pub use reconciliation::{Reconciliation, RecoveredResult};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};

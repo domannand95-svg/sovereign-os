@@ -7,9 +7,21 @@ use std::io::{BufReader, Seek};
 
 const PENDING: &str = "commit.pending";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Verified record of application. This does not establish sync completion
+/// or whether the original caller received a durability acknowledgement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredResult {
+    pub execution_id: ExecutionId,
+    /// BLAKE3 checksum of the verified frame header and canonical payload.
+    pub digest: [u8; 32],
+    pub sequence_tick: u64,
+    /// Start of this frame in the complete log replayed from genesis.
+    pub file_offset: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Reconciliation {
-    Applied,
+    Applied(RecoveredResult),
     Absent,
     OutcomeUnknown,
 }
@@ -77,8 +89,10 @@ pub(super) fn check_open(dir: &Path) -> Result<Option<ExecutionId>, EngineError>
     let Some(frame) = pending(dir)? else {
         return Ok(None);
     };
-    if StorageEngine::reconcile(dir, frame.sequence_tick, &frame.payload) != Reconciliation::Applied
-    {
+    if !matches!(
+        StorageEngine::reconcile(dir, frame.sequence_tick, &frame.payload),
+        Reconciliation::Applied(_)
+    ) {
         return Err(EngineError::ReconciliationRequired);
     }
     // Recovered reads are safe. Do not silently release the persistent fence.
@@ -244,7 +258,8 @@ fn inspect(dir: &Path, tick: u64, expected: &CommitRecordPayload) -> Option<Reco
                 return None;
             }
         }
-        if reader.stream_position().ok()? == end {
+        let file_offset = reader.stream_position().ok()?;
+        if file_offset == end {
             break;
         }
         let f = read_frame(&mut reader)?;
@@ -260,7 +275,12 @@ fn inspect(dir: &Path, tick: u64, expected: &CommitRecordPayload) -> Option<Reco
                     && f.checksum
                         == CommitLogFrame::compute_checksum(tick, &expected.encode_canonical())
                 {
-                    Reconciliation::Applied
+                    Reconciliation::Applied(RecoveredResult {
+                        execution_id: p.execution_id.clone(),
+                        digest: f.checksum,
+                        sequence_tick: f.sequence_tick,
+                        file_offset,
+                    })
                 } else if p.execution_id != expected.execution_id && intent.is_none() {
                     // Positive exclusion: a different valid transaction owns the
                     // exact slot on this lineage, and no unresolved intent exists.
