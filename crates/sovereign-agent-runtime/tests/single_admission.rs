@@ -198,3 +198,17 @@ fn distinct_legitimate_evaluations_each_admit_once() {
         assert!(!execute(&mut registry, grant, target));
     }
 }
+
+#[test]
+fn second_admission_reports_the_evaluation_as_already_admitted() {
+    let request = request("repo/src/lib.rs");
+    let evaluation = approve(&request, "2026-08-20T09:59:00Z");
+    let mut registry = registry();
+    registry.admit(&request, &evaluation, FIRST_ISSUE).unwrap();
+    for issued_at in [FIRST_ISSUE, SECOND_ISSUE] {
+        assert_eq!(
+            registry.admit(&request, &evaluation, issued_at),
+            Err(ExecutionAuthorizationError::EvaluationAlreadyAdmitted)
+        );
+    }
+}
