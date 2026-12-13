@@ -5,14 +5,28 @@ use std::path::Path;
 
 fn applied(dir: &Path, tick: u64, p: &CommitRecordPayload, offset: u64) {
     let digest = CommitLogFrame::compute_checksum(tick, &p.encode_canonical());
-    let want=format!("Applied(RecoveredResult {{ execution_id: {:?}, digest: {digest:?}, sequence_tick: {tick}, file_offset: {offset} }})",p.execution_id);
-    check(dir, tick, p, &want);
+    let expected = crate::storage::RecoveredResult {
+        execution_id: p.execution_id.clone(),
+        digest,
+        sequence_tick: tick,
+        file_offset: offset,
+    };
+    check(dir, tick, p, Reconciliation::Applied(expected));
 }
-fn check(dir: &Path, tick: u64, p: &CommitRecordPayload, want: &str) {
+fn check(dir: &Path, tick: u64, p: &CommitRecordPayload, want: Reconciliation) {
     let before = files(dir);
     let result = StorageEngine::reconcile(dir, tick, p);
     assert_eq!(files(dir), before, "reconciliation changed storage");
-    assert_eq!(format!("{result:?}"), want);
+    assert_eq!(result, want);
+    if let Reconciliation::Applied(ref r) = result {
+        println!(
+            "MATCH id={} digest={} tick={} offset={}",
+            r.execution_id.as_str(),
+            hex::encode(r.digest),
+            r.sequence_tick,
+            r.file_offset
+        );
+    }
 }
 pub(super) fn files(dir: &Path) -> BTreeMap<std::ffi::OsString, Vec<u8>> {
     fs::read_dir(dir)
@@ -55,20 +69,20 @@ fn a6_verified_other_transaction_at_original_tick() {
         POLICY,
     );
     drop(e);
-    check(dir.path(), 2, &p, "Absent");
+    check(dir.path(), 2, &p, Reconciliation::Absent);
     let mut bad = p.clone();
     bad.post_revision += 1;
-    check(dir.path(), 2, &bad, "OutcomeUnknown");
+    check(dir.path(), 2, &bad, Reconciliation::OutcomeUnknown);
 }
 #[test]
 fn a7_exact_once_in_verified_history() {
     let (dir, e, p, _) = fixture();
-    let offset = image(&e).log.len();
+    let offset = image(&e).log.len() as u64;
     e.commit_record(2, p.clone()).unwrap();
     e.create_snapshot().unwrap();
     accept(&e, "exe_003", vec![StateMutation::delete(b"k")], POLICY);
     drop(e);
-    applied(dir.path(), 2, &p, offset as u64);
+    applied(dir.path(), 2, &p, offset);
 }
 #[test]
 fn a7_complete_sync_and_flush_failures() {
@@ -78,7 +92,7 @@ fn a7_complete_sync_and_flush_failures() {
             drop(e);
             e = StorageEngine::open(dir.path(), SyncPolicy::FsyncPeriodic).unwrap();
         }
-        let offset = image(&e).log.len();
+        let offset = image(&e).log.len() as u64;
         e.writer.lock().unwrap().inject(fault, u64::MAX);
         assert!(matches!(
             e.commit_record(2, p.clone()),
@@ -86,7 +100,7 @@ fn a7_complete_sync_and_flush_failures() {
         ));
         drop(e);
         for _ in 0..2 {
-            applied(dir.path(), 2, &p, offset as u64);
+            applied(dir.path(), 2, &p, offset);
             let e = StorageEngine::open(dir.path(), POLICY).unwrap();
             assert_eq!(image(&e), a);
         }
@@ -95,13 +109,13 @@ fn a7_complete_sync_and_flush_failures() {
 #[test]
 fn a8_no_log_prefix_only_and_pruned_are_not_absence() {
     let (dir, e, p, _) = fixture();
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
     e.commit_record(2, p.clone()).unwrap();
     e.compact().unwrap();
     drop(e);
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
     fs::remove_file(dir.path().join("commit.log")).unwrap();
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
 }
 #[test]
 fn a8_mismatch_duplicate_corrupt_and_torn() {
@@ -110,18 +124,18 @@ fn a8_mismatch_duplicate_corrupt_and_torn() {
     drop(e);
     let mut other = p.clone();
     other.package_digest = Sha256Digest::new("a".repeat(64)).unwrap();
-    check(dir.path(), 2, &other, "OutcomeUnknown");
-    check(dir.path(), 1, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &other, Reconciliation::OutcomeUnknown);
+    check(dir.path(), 1, &p, Reconciliation::OutcomeUnknown);
     let (_, dup) = payload(&a, "exe_002", vec![StateMutation::put(b"k", b"c")]);
     let path = dir.path().join("commit.log");
     fs::write(&path, dup.log).unwrap();
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
     let mut bytes = a.log;
     *bytes.last_mut().unwrap() ^= 1;
     fs::write(&path, &bytes).unwrap();
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
     fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
 }
 #[test]
 fn a8_partial_open_must_not_truncate() {
@@ -130,7 +144,7 @@ fn a8_partial_open_must_not_truncate() {
     let opened = StorageEngine::open(dir.path(), POLICY);
     assert_eq!(files(dir.path()), before);
     assert!(opened.is_err());
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
 }
 #[test]
 fn a8_disappearing_complete_frame_is_not_absence() {
@@ -144,7 +158,7 @@ fn a8_disappearing_complete_frame_is_not_absence() {
     drop(e);
     fs::write(dir.path().join("commit.log"), prefix).unwrap();
     assert!(StorageEngine::open(dir.path(), POLICY).is_err());
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
 }
 #[test]
 fn a9_rebased_duplicate_after_reopen_is_refused() {
@@ -209,16 +223,10 @@ fn a9_replication_preserves_unknown() {
 fn a10_reopened_compaction_refused_before_snapshot() {
     let (dir, p, _) = uncertain("sync");
     let e = StorageEngine::open(dir.path(), POLICY).unwrap();
-    let offset = CommitLogFrame::read_from(
-        &mut File::open(dir.path().join("commit.log")).unwrap(),
-        DEFAULT_MAX_FRAME_PAYLOAD_BYTES,
-    )
-    .unwrap()
-    .payload
-    .encode_canonical()
-    .len()
-        + CommitLogFrame::HEADER_SIZE
-        + CommitLogFrame::CHECKSUM_SIZE;
+    use std::io::Seek;
+    let mut log = File::open(dir.path().join("commit.log")).unwrap();
+    CommitLogFrame::read_from(&mut log, DEFAULT_MAX_FRAME_PAYLOAD_BYTES).unwrap();
+    let offset = log.stream_position().unwrap();
     let before = files(dir.path());
     assert!(matches!(e.compact(), Err(EngineError::WriteFenced { .. })));
     assert!(matches!(
@@ -226,7 +234,7 @@ fn a10_reopened_compaction_refused_before_snapshot() {
         Err(EngineError::WriteFenced { .. })
     ));
     assert_eq!(files(dir.path()), before);
-    applied(dir.path(), 2, &p, offset as u64);
+    applied(dir.path(), 2, &p, offset);
 }
 
 #[test]
@@ -396,7 +404,7 @@ fn fresh_result(scenario: &str) {
         let stdout = String::from_utf8_lossy(&out.stdout);
         for line in stdout
             .lines()
-            .filter(|s| s.contains("CONTROL ") || s.contains("RECOVERED "))
+            .filter(|s| s.contains("MATCH ") || s.contains("CONTROL ") || s.contains("RECOVERED "))
         {
             println!("{line}");
         }
@@ -439,9 +447,9 @@ fn damaged_suffix_withholds_match() {
     let path = dir.path().join("commit.log");
     *log.last_mut().unwrap() ^= 1;
     fs::write(&path, &log).unwrap();
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
     fs::write(&path, &log[..log.len() - 1]).unwrap();
-    check(dir.path(), 2, &p, "OutcomeUnknown");
+    check(dir.path(), 2, &p, Reconciliation::OutcomeUnknown);
 }
 #[test]
 fn recovered_first_frame_at_zero() {
