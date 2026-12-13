@@ -354,3 +354,7 @@ impl StorageEngine {
         self.tree.lock().unwrap().get(key).map(|v| v.to_vec())
     }
 }
+
+#[cfg(test)]
+#[path = "os4_tests.rs"]
+mod os4_tests;

@@ -75,6 +75,13 @@ impl CommitLogWriter {
     ) -> Result<DurabilityAcknowledgement, FrameError> {
         let mut file_guard = self.file.lock().unwrap();
         let mut tick_guard = self.current_tick.lock().unwrap();
+        #[cfg(test)]
+        let mut adapter = test_io::Meter {
+            file: &mut file_guard,
+            writes: 0,
+        };
+        #[cfg(test)]
+        let file_guard = &mut adapter;
 
         let payload_bytes = payload.encode_canonical();
         let payload_len = payload_bytes.len() as u64;
@@ -139,3 +146,7 @@ impl CommitLogWriter {
         &self.path
     }
 }
+
+#[cfg(test)]
+#[path = "test_io.rs"]
+mod test_io;
