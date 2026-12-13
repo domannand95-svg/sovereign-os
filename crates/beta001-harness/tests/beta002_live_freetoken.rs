@@ -12,8 +12,8 @@
 //! - FT-B2-009: Full governed dispatch executes and commits mutation to agent-test/freetoken-result
 //! - FT-B2-010: Replaying consumed execution claim yields cached receipt with zero secondary mutation
 
-use chrono::Utc;
 use reqwest::blocking::Client;
+use sovereign_agent_runtime::clock::Stamp;
 use std::time::Duration;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -291,7 +291,7 @@ fn test_ft_b2_009_and_010_governed_dispatch_and_idempotent_replay() {
     let raw_output = r#"{"intent": "Commit MoE state", "target_key": "agent-test/freetoken-result", "payload_value": "42"}"#;
     let candidate = UntrustedProposalParser::parse(raw_output).unwrap();
 
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_ft_runner".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_ft_dispatch_001".to_string()).unwrap(),
@@ -355,6 +355,19 @@ fn test_ft_b2_009_and_010_governed_dispatch_and_idempotent_replay() {
         signature: "caller_sig_ft".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = approval_receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let approval_receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature = support_scan::sign(
+        "execution-v1",
+        &(&exec_req, &approval_receipt, &signed_proposal),
+    );
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &approval_receipt)
         .unwrap();
@@ -450,3 +463,5 @@ fn test_live_freetoken_governed_execution() {
 
     assert_eq!(candidate.target_key, "agent-test/freetoken-result");
 }
+
+mod support_scan;

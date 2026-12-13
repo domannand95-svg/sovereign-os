@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentLeaseValidationResult {
@@ -41,8 +41,8 @@ impl AgentLeaseValidator {
         // Validate temporal bounds and expiration (TC-AGENT-LEASE-002)
         if let Some(bounds) = value.get("temporal_bounds") {
             if let Some(exp_str) = bounds.get("expires_at").and_then(|v| v.as_str()) {
-                if let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_str) {
-                    if exp_dt < Utc::now() {
+                if let Ok(exp_dt) = Stamp::parse_from_rfc3339(exp_str) {
+                    if exp_dt < Stamp::now() {
                         return AgentLeaseValidationResult::Invalid("Lease expired".into());
                     }
                 }
@@ -101,8 +101,8 @@ mod agent_capability_lease_tests {
     use super::*;
 
     fn get_valid_lease() -> serde_json::Value {
-        let future_exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let future_exp = (Stamp::now().checked_add_seconds(3600).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
 
         json!({
             "schema_version": "REPOSITORY_AGENT_CAPABILITY_LEASE-v1",
@@ -137,8 +137,8 @@ mod agent_capability_lease_tests {
     #[test]
     fn tc_agent_lease_002_reject_expired_lease() {
         let mut lease = get_valid_lease();
-        let past_exp = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let past_exp = (Stamp::now().checked_add_seconds(-900).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
         lease["temporal_bounds"]["issued_at"] = json!(past_iss);
         lease["temporal_bounds"]["expires_at"] = json!(past_exp);
 

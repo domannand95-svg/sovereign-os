@@ -86,7 +86,7 @@ fn test_n014_001_two_node_state_convergence_over_wire() {
 
         primary_engine.commit_record(i, payload.clone()).unwrap();
 
-        let wire_frame = StateReplicator::create_commit_wire_frame(i, &payload);
+        let wire_frame = signed_frame(i, &payload);
 
         let mut wire_bytes = Vec::new();
         wire_frame.write_to(&mut wire_bytes).unwrap();
@@ -143,7 +143,7 @@ fn test_n014_002_replay_shield_rejects_duplicate_or_historical_ticks() {
     staging_tree.apply_raw_mutations(&payload1.mutations);
     primary_engine.commit_record(1, payload1.clone()).unwrap();
 
-    let frame1 = StateReplicator::create_commit_wire_frame(1, &payload1);
+    let frame1 = signed_frame(1, &payload1);
 
     StateReplicator::ingest_replicated_frame(&replica_engine, &frame1).unwrap();
     assert_eq!(replica_engine.current_sequence_tick(), 1);
@@ -179,7 +179,7 @@ fn test_n014_003_sequence_gap_rejects_out_of_order_frames() {
     );
     primary_engine.commit_record(1, payload.clone()).unwrap();
 
-    let frame_gap = StateReplicator::create_commit_wire_frame(3, &payload);
+    let frame_gap = signed_frame(3, &payload);
 
     let gap_res = StateReplicator::ingest_replicated_frame(&replica_engine, &frame_gap);
     assert!(matches!(
@@ -222,7 +222,7 @@ fn test_n014_004_replica_cold_start_recovery_preserves_replicated_state() {
             staging_tree.apply_raw_mutations(&payload.mutations);
 
             primary_engine.commit_record(i, payload.clone()).unwrap();
-            let frame = StateReplicator::create_commit_wire_frame(i, &payload);
+            let frame = signed_frame(i, &payload);
             StateReplicator::ingest_replicated_frame(&replica_engine, &frame).unwrap();
         }
 
@@ -255,4 +255,36 @@ fn test_n014_005_invalid_message_type_fails_closed() {
             WireMessageType::SyncRequest
         ))
     ));
+}
+
+fn signed_frame(tick: u64, payload: &CommitRecordPayload) -> WireFrame {
+    static SETUP: std::sync::Once = std::sync::Once::new();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[32; 32]);
+    SETUP.call_once(|| {
+        std::env::set_var(
+            "SOVEREIGN_PRIMARY_KEY",
+            hex::encode(key.verifying_key().as_bytes()),
+        );
+        std::env::set_var("SOVEREIGN_REPLICA_CLUSTER", "test");
+    });
+    StateReplicator::signed_commit("test", &key, tick, payload)
+}
+
+#[test]
+fn unauthenticated_or_divergent_commit_never_mutates_live_state() {
+    let dir = tempdir().unwrap();
+    let engine = StorageEngine::open(dir.path(), SyncPolicy::FsyncOnCommit).unwrap();
+    let root = engine.current_state_root();
+    let mut payload = build_payload(
+        "exe_001",
+        &StateTree::new(),
+        &compute_genesis_transition_root(),
+        vec![StateMutation::put(b"key", b"value")],
+    );
+    let unsigned = StateReplicator::create_commit_wire_frame(1, &payload);
+    assert!(StateReplicator::ingest_replicated_frame(&engine, &unsigned).is_err());
+    payload.post_state_root = "bad".into();
+    assert!(engine.commit_record(1, payload).is_err());
+    assert_eq!(root, engine.current_state_root());
+    assert_eq!(0, engine.current_sequence_tick());
 }

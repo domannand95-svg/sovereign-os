@@ -1,5 +1,5 @@
-use chrono::Utc;
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PolicyEvaluationResultValidationResult {
@@ -120,7 +120,7 @@ mod policy_evaluation_result_schema_tests {
     use super::*;
 
     fn get_valid_evaluation_result() -> serde_json::Value {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = Stamp::now().to_rfc3339();
         json!({
             "schema_version": "REPOSITORY_POLICY_EVALUATION_RESULT-v1",
             "evaluation_id": "eval_01XYZ",

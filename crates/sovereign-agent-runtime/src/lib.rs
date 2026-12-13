@@ -11,6 +11,7 @@
 pub mod adapters;
 pub mod audit_projection;
 pub mod capability;
+pub mod clock;
 mod encoding;
 pub mod execution;
 pub mod identity;

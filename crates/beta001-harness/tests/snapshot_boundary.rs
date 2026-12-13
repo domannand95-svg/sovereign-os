@@ -128,3 +128,53 @@ fn test_c013_005_atomic_publication_cleans_up_temp_file() {
     let tmp_path = snap_path.with_extension("tmp.5");
     assert!(!tmp_path.exists());
 }
+
+#[test]
+fn snapshot_rejects_inconsistent_lengths_before_field_reads() {
+    use beta001_harness::storage::{StorageEngine, SyncPolicy};
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sample.snap");
+    let mut tree = StateTree::new();
+    tree.apply_raw_mutations(&[StateMutation::put(b"k", b"value")]);
+    StateSnapshot::write_atomic(&path, &tree, 1, "tip").unwrap();
+    let good = std::fs::read(&path).unwrap();
+    let root = 26;
+    let transition = root + 4 + tree.compute_state_root().len();
+    let count = transition + 4 + 3;
+    let key = count + 8;
+    let value = key + 4 + 1;
+    for offset in [root, transition, key, value] {
+        let mut broken = good.clone();
+        broken[offset..offset + 4].copy_from_slice(&4096_u32.to_be_bytes());
+        std::fs::write(&path, broken).unwrap();
+        assert!(matches!(
+            StateSnapshot::load_and_verify(&path),
+            Err(SnapshotError::MalformedPayload(_))
+        ));
+    }
+    let mut broken = good.clone();
+    broken[count..count + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+    std::fs::write(&path, broken).unwrap();
+    assert!(matches!(
+        StateSnapshot::load_and_verify(&path),
+        Err(SnapshotError::MalformedPayload(_))
+    ));
+    std::fs::write(&path, &good).unwrap();
+    let file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    assert!(matches!(
+        StateSnapshot::load_and_verify(&path),
+        Err(SnapshotError::MalformedPayload(_))
+    ));
+    let engine = StorageEngine::open(dir.path(), SyncPolicy::FsyncOnCommit).unwrap();
+    assert_eq!(engine.current_sequence_tick(), 0);
+    drop(engine);
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(
+        StorageEngine::open(dir.path(), SyncPolicy::FsyncOnCommit)
+            .unwrap()
+            .current_sequence_tick(),
+        1
+    );
+}

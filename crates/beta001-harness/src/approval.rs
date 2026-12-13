@@ -4,6 +4,7 @@
 //! Invariant: Approval Evidence != Capability Creation (Δ Authority = 0)
 
 use serde::{Deserialize, Serialize};
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ApprovalLevel {
@@ -34,19 +35,22 @@ pub enum ApprovalValidationError {
 impl ApprovalReceipt {
     /// Validates the inherent cryptographic and temporal integrity of the receipt.
     pub fn validate_integrity(&self) -> Result<(), ApprovalValidationError> {
-        let current_time = "2026-08-24T00:00:00Z";
-
-        // Ensure receipt has not expired
-        if self.expiration_timestamp.as_str() < current_time {
+        let issue = Stamp::parse_from_rfc3339(&self.timestamp)
+            .map_err(|_| ApprovalValidationError::ExpiredReceipt)?;
+        let end = Stamp::parse_from_rfc3339(&self.expiration_timestamp)
+            .map_err(|_| ApprovalValidationError::ExpiredReceipt)?;
+        let now = Stamp::now();
+        if issue > now || now >= end {
             return Err(ApprovalValidationError::ExpiredReceipt);
         }
-
-        // Ensure cryptographic binding exists (simulated via strict string presence)
-        if self.signature.trim().is_empty() || self.signature == "unsigned" {
-            return Err(ApprovalValidationError::InvalidSignature);
-        }
-
-        Ok(())
+        let mut unsigned = self.clone();
+        unsigned.signature.clear();
+        verify_signed(
+            "SOVEREIGN_APPROVAL_KEY",
+            b"approval-v1",
+            &unsigned,
+            &self.signature,
+        )
     }
 
     /// Verifies that the approver possessed the requisite scope for the given risk level.
@@ -60,4 +64,48 @@ impl ApprovalReceipt {
         }
         Ok(())
     }
+}
+
+/// Each role has a separate, operator-pinned public key. No implicit demo keys.
+pub(crate) fn verify_signed<T: Serialize>(
+    pin: &str,
+    domain: &[u8],
+    value: &T,
+    signature: &str,
+) -> Result<(), ApprovalValidationError> {
+    let key = std::env::var(pin).map_err(|_| ApprovalValidationError::InvalidSignature)?;
+    verify_with_key(&key, domain, value, signature)
+}
+
+fn verify_with_key<T: Serialize>(
+    key: &str,
+    domain: &[u8],
+    value: &T,
+    signature: &str,
+) -> Result<(), ApprovalValidationError> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let invalid = |_| ApprovalValidationError::InvalidSignature;
+    let mut bytes = [0u8; 32];
+    hex::decode_to_slice(key, &mut bytes).map_err(invalid)?;
+    let key =
+        VerifyingKey::from_bytes(&bytes).map_err(|_| ApprovalValidationError::InvalidSignature)?;
+    let mut sig = [0u8; 64];
+    hex::decode_to_slice(signature, &mut sig).map_err(invalid)?;
+    let mut message = domain.to_vec();
+    message.push(0);
+    serde_json::to_writer(&mut message, value)
+        .map_err(|_| ApprovalValidationError::InvalidSignature)?;
+    key.verify_strict(&message, &Signature::from_bytes(&sig))
+        .map_err(|_| ApprovalValidationError::InvalidSignature)
+}
+
+#[test]
+fn signed_fields_and_role_must_match() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let key = SigningKey::from_bytes(&[13; 32]);
+    let public = hex::encode(key.verifying_key().as_bytes());
+    let sig = hex::encode(key.sign(b"approval-v1\0\"test\"").to_bytes());
+    assert!(verify_with_key(&public, b"approval-v1", &"test", &sig).is_ok());
+    assert!(verify_with_key(&public, b"approval-v1", &"changed", &sig).is_err());
+    assert!(verify_with_key(&public, b"execution-v1", &"test", &sig).is_err());
 }

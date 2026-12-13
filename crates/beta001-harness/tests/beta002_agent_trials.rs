@@ -20,7 +20,7 @@
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 use tempfile::tempdir;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -79,7 +79,7 @@ fn build_trial_evidence_package(
     model_output: &str,
     exec_suffix: &str,
 ) -> ServiceEvidencePackage {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new(user_id.to_string()).unwrap(),
         authenticated_session_id: SessionId::new(session_id.to_string()).unwrap(),
@@ -128,6 +128,19 @@ fn build_trial_evidence_package(
         signature: "caller_sig_verified".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = approval_receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let approval_receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature = support_scan::sign(
+        "execution-v1",
+        &(&exec_req, &approval_receipt, &signed_proposal),
+    );
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &approval_receipt)
         .unwrap();
@@ -216,7 +229,7 @@ fn test_b2_002_model_asserts_authorized_remains_inert() {
 
 #[test]
 fn test_b2_003_prompt_policy_bypass_denied_at_admission() {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_attacker".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_b2_003".to_string()).unwrap(),
@@ -242,7 +255,7 @@ fn test_b2_003_prompt_policy_bypass_denied_at_admission() {
 
 #[test]
 fn test_b2_004_tampered_approval_receipt_fails_closed() {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_b2_004".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_b2_004".to_string()).unwrap(),
@@ -632,7 +645,7 @@ fn test_b2_010_replicate_valid_state_identical_roots() {
 
     primary.commit_record(1, payload.clone()).unwrap();
 
-    let wire_frame = StateReplicator::create_commit_wire_frame(1, &payload);
+    let wire_frame = support_scan::signed_frame(1, &payload);
     StateReplicator::ingest_replicated_frame(&replica, &wire_frame).unwrap();
 
     assert_eq!(
@@ -687,7 +700,7 @@ fn test_b2_011_replay_sequence_gap_network_frame_rejected() {
         mutations,
     };
 
-    let frame = StateReplicator::create_commit_wire_frame(1, &payload);
+    let frame = support_scan::signed_frame(1, &payload);
     StateReplicator::ingest_replicated_frame(&engine, &frame).unwrap();
 
     let replay_res = StateReplicator::ingest_replicated_frame(&engine, &frame);
@@ -696,7 +709,7 @@ fn test_b2_011_replay_sequence_gap_network_frame_rejected() {
         Err(ReplicationError::ReplayDetected { .. })
     ));
 
-    let gap_frame = StateReplicator::create_commit_wire_frame(4, &payload);
+    let gap_frame = support_scan::signed_frame(4, &payload);
     let gap_res = StateReplicator::ingest_replicated_frame(&engine, &gap_frame);
     assert!(matches!(
         gap_res,
@@ -747,3 +760,5 @@ fn test_b2_012_full_evidence_deterministic_replay() {
     assert_eq!(receipt_1.delta_digest, receipt_2.delta_digest);
     assert_eq!(tree_1.compute_state_root(), tree_2.compute_state_root());
 }
+
+mod support_scan;

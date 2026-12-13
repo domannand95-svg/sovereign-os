@@ -59,6 +59,15 @@ where
         records: &mut ReplayIterator,
         vector: &mut StateVector,
     ) -> Result<ReplaySummary, ReplayError<M::Error>> {
+        self.replay_through(records, vector, None)
+    }
+
+    pub(crate) fn replay_through(
+        &self,
+        records: &mut ReplayIterator,
+        vector: &mut StateVector,
+        stop: Option<Lsn>,
+    ) -> Result<ReplaySummary, ReplayError<M::Error>> {
         let mut records_applied = 0;
         let mut final_lsn = None;
 
@@ -74,6 +83,9 @@ where
 
             final_lsn = Some(record.lsn);
             records_applied += 1;
+            if stop == final_lsn {
+                break;
+            }
         }
 
         Ok(ReplaySummary {
@@ -192,7 +204,7 @@ impl ReplayIterator {
         }
 
         let path = &self.segment_paths[self.current_segment_idx].1;
-        self.current_segment_bytes = fs::read(path).map_err(|_| LedgerError::SegmentCorrupted)?;
+        self.current_segment_bytes = crate::witness::bounded(path, self.config.max_segment_size)?;
         self.offset = 0;
 
         Ok(())
@@ -206,7 +218,9 @@ impl ReplayIterator {
         loop {
             if self.current_segment_idx >= self.segment_paths.len() {
                 self.terminated = true;
-                return None;
+                return crate::witness::require_count(&self.config, self.expected_lsn.get())
+                    .err()
+                    .map(Err);
             }
 
             if self.offset >= self.current_segment_bytes.len() {
@@ -214,7 +228,9 @@ impl ReplayIterator {
 
                 if self.current_segment_idx >= self.segment_paths.len() {
                     self.terminated = true;
-                    return None;
+                    return crate::witness::require_count(&self.config, self.expected_lsn.get())
+                        .err()
+                        .map(Err);
                 }
 
                 if let Err(err) = self.load_current_segment() {
@@ -268,6 +284,14 @@ impl ReplayIterator {
                     return Some(Err(LedgerError::LsnSequenceGap));
                 }
 
+                if let Err(e) = crate::witness::verify(
+                    &self.config,
+                    record.lsn,
+                    &self.current_segment_bytes[self.offset..record_end],
+                ) {
+                    self.terminated = true;
+                    return Some(Err(e));
+                }
                 self.offset = record_end;
                 self.expected_lsn = match record.lsn.next() {
                     Ok(next) => next,

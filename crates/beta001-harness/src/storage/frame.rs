@@ -135,9 +135,7 @@ impl CommitRecordPayload {
 
         fn read_string(r: &mut impl Read) -> Result<String, FrameError> {
             let len = read_u32(r)? as usize;
-            let mut buf = vec![0u8; len];
-            r.read_exact(&mut buf)
-                .map_err(|e| FrameError::IoError(e.to_string()))?;
+            let buf = bounded_bytes(r, len)?;
             String::from_utf8(buf).map_err(|e| FrameError::MalformedPayload(e.to_string()))
         }
 
@@ -158,15 +156,14 @@ impl CommitRecordPayload {
         let transition_root = read_string(&mut reader)?;
 
         let mutation_count = read_u32(&mut reader)? as usize;
-        let mut mutations = Vec::with_capacity(mutation_count);
+        if mutation_count > 65536 {
+            return Err(FrameError::MalformedPayload("Mutation count limit".into()));
+        }
+        let mut mutations = Vec::new();
 
         for _ in 0..mutation_count {
             let k_len = read_u32(&mut reader)? as usize;
-            let mut k_buf = vec![0u8; k_len];
-            reader
-                .read_exact(&mut k_buf)
-                .map_err(|e| FrameError::IoError(e.to_string()))?;
-
+            let k_buf = bounded_bytes(&mut reader, k_len)?;
             let mut op_byte = [0u8; 1];
             reader
                 .read_exact(&mut op_byte)
@@ -174,10 +171,7 @@ impl CommitRecordPayload {
 
             if op_byte[0] == 1 {
                 let v_len = read_u32(&mut reader)? as usize;
-                let mut v_buf = vec![0u8; v_len];
-                reader
-                    .read_exact(&mut v_buf)
-                    .map_err(|e| FrameError::IoError(e.to_string()))?;
+                let v_buf = bounded_bytes(&mut reader, v_len)?;
                 mutations.push(StateMutation::put(k_buf, v_buf));
             } else if op_byte[0] == 0 {
                 mutations.push(StateMutation::delete(k_buf));
@@ -298,7 +292,7 @@ impl CommitLogFrame {
             .map_err(|e| FrameError::IoError(e.to_string()))?;
         let payload_len = u64::from_be_bytes(len_buf);
 
-        if payload_len > max_payload_len {
+        if payload_len > max_payload_len.min(64 * 1024 * 1024) {
             return Err(FrameError::PayloadLengthExceeded {
                 length: payload_len,
                 max: max_payload_len,
@@ -331,4 +325,26 @@ impl CommitLogFrame {
             checksum,
         })
     }
+}
+
+fn bounded_bytes(reader: &mut impl Read, size: usize) -> Result<Vec<u8>, FrameError> {
+    if size > 16 * 1024 * 1024 {
+        return Err(FrameError::MalformedPayload("Field too large".into()));
+    }
+    let mut bytes = Vec::new();
+    reader
+        .take(size as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| FrameError::IoError(e.to_string()))?;
+    if bytes.len() != size {
+        return Err(FrameError::MalformedPayload("Incomplete field".into()));
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn field_length_is_bounded_and_short_reads_fail() {
+    assert!(bounded_bytes(&mut &b"abc"[..], 4).is_err());
+    assert!(bounded_bytes(&mut &b""[..], u32::MAX as usize).is_err());
+    assert_eq!(bounded_bytes(&mut &b"abc"[..], 3).unwrap(), b"abc");
 }

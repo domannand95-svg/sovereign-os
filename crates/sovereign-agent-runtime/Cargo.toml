@@ -9,7 +9,7 @@ sovereign-audit = { version = "0.1.0", path = "../sovereign-audit" }
 sovereign-policy = { version = "0.1.0", path = "../sovereign-policy" }
 blake3 = "1.5"
 hex = "0.4"
-chrono = "0.4"
+jiff = { version = "=1.1.1", default-features = false, features = ["std"] }
 ed25519-dalek = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

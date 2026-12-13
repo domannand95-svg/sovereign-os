@@ -1,5 +1,5 @@
-use chrono::Utc;
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExternalEvidenceValidationResult {
@@ -100,7 +100,7 @@ mod external_evidence_schema_tests {
     use super::*;
 
     fn get_valid_external_evidence() -> serde_json::Value {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = Stamp::now().to_rfc3339();
         json!({
             "schema_version": "REPOSITORY_EXTERNAL_EVIDENCE-v1",
             "external_evidence_id": "ext_evid_01XYZ",

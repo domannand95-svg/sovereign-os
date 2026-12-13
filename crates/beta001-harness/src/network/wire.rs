@@ -199,7 +199,7 @@ impl WireFrame {
             .map_err(|e| WireError::IoError(e.to_string()))?;
         let payload_len = u64::from_be_bytes(len_buf);
 
-        if payload_len > max_payload_bytes {
+        if payload_len > max_payload_bytes.min(64 * 1024 * 1024) {
             return Err(WireError::PayloadLengthExceeded {
                 length: payload_len,
                 max: max_payload_bytes,

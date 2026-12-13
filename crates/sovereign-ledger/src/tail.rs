@@ -35,6 +35,7 @@ pub fn discover_ledger_tail(config: &LedgerConfig) -> Result<TailDiscovery, Ledg
         }
     }
 
+    crate::witness::require_count(config, records_validated as u64)?;
     Ok(TailDiscovery {
         tail_lsn,
         segments_scanned: segments.len(),
@@ -72,6 +73,10 @@ mod tests {
             };
             let mut encoded = [0_u8; 128];
             let written = record.encode_into(&mut encoded).unwrap();
+            let config = LedgerConfig::new(root.to_path_buf());
+            if crate::witness::require_count(&config, *lsn).is_ok() {
+                crate::witness::commit(&config, Lsn(*lsn), &encoded[..written]).unwrap();
+            }
             bytes.extend_from_slice(&encoded[..written]);
         }
         fs::write(&path, bytes).unwrap();

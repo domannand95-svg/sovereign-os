@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExternalIdentityValidationResult {
@@ -49,8 +49,8 @@ impl ExternalIdentityValidator {
         // Validate temporal bounds and expiration (TC-EXT-ID-006)
         if let Some(prov) = value.get("cryptographic_provenance") {
             if let Some(exp_str) = prov.get("expires_at").and_then(|v| v.as_str()) {
-                if let Ok(exp_dt) = DateTime::parse_from_rfc3339(exp_str) {
-                    if exp_dt < Utc::now() {
+                if let Ok(exp_dt) = Stamp::parse_from_rfc3339(exp_str) {
+                    if exp_dt < Stamp::now() {
                         return ExternalIdentityValidationResult::Invalid(
                             "Identity assertion expired".into(),
                         );
@@ -97,8 +97,8 @@ mod external_identity_assertion_tests {
     use super::*;
 
     fn get_valid_identity_assertion() -> serde_json::Value {
-        let future_exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let future_exp = (Stamp::now().checked_add_seconds(3600).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
 
         json!({
             "schema_version": "REPOSITORY_EXTERNAL_IDENTITY_ASSERTION-v1",
@@ -181,8 +181,8 @@ mod external_identity_assertion_tests {
     #[test]
     fn tc_ext_id_006_reject_expired_assertion() {
         let mut assertion = get_valid_identity_assertion();
-        let past_exp = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let past_exp = (Stamp::now().checked_add_seconds(-900).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
         assertion["cryptographic_provenance"]["issued_at"] = json!(past_iss);
         assertion["cryptographic_provenance"]["expires_at"] = json!(past_exp);
 

@@ -41,6 +41,7 @@ pub use state_root::{compute_state_root, compute_state_root_from_encoded, DOMAIN
 mod restore;
 mod scan;
 mod tail;
+mod witness;
 pub use restore::{
     initialize_from_snapshot_or_replay, RestorationDiagnostics, RestorationOutcome,
     RestorationSource, SnapshotValidationCounters,

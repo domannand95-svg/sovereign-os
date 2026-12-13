@@ -50,6 +50,7 @@ pub enum ReplayError {
     InvalidTimestamp,
     NonMonotonicTime,
     DuplicateGrant,
+    DuplicateEvaluation,
     UnknownGrant,
     InactiveGrant,
     DuplicateExecution,
@@ -65,6 +66,10 @@ pub fn replay(
     execution_verifying_key: &[u8; 32],
 ) -> Result<ReplayedRuntimeState, ReplayError> {
     let mut grants = HashMap::<GrantId, CapabilityGrant>::new();
+    // Same rule as the live registry: one signed evaluation yields at most one
+    // admitted grant, whatever issue time each grant records. A revoked grant
+    // keeps its evaluation, so it cannot be replaced from that evaluation.
+    let mut admitted_evaluations = HashSet::<String>::new();
     let mut consumed_grants = HashSet::new();
     let mut authorized_attempts = HashMap::<AttemptId, GrantId>::new();
     let mut recorded_receipts = HashSet::new();
@@ -86,12 +91,13 @@ pub fn replay(
                 if grant.status != GrantStatus::Active {
                     return Err(ReplayError::InactiveGrant);
                 }
-                if grants
-                    .insert(grant.grant_id.clone(), grant.clone())
-                    .is_some()
-                {
+                if grants.contains_key(&grant.grant_id) {
                     return Err(ReplayError::DuplicateGrant);
                 }
+                if !admitted_evaluations.insert(grant.evaluation_digest.clone()) {
+                    return Err(ReplayError::DuplicateEvaluation);
+                }
+                grants.insert(grant.grant_id.clone(), grant.clone());
             }
             RuntimeEvent::GrantRevoked { grant_id, .. } => {
                 let grant = grants.get_mut(grant_id).ok_or(ReplayError::UnknownGrant)?;

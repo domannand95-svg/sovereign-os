@@ -192,3 +192,28 @@ fn structural_corruption_cannot_mutate_live_state() {
         compute_state_root(&live_before)
     );
 }
+
+#[test]
+fn trusted_history_rejects_removed_tail_and_foreign_record() {
+    let config = test_config("witness_removed");
+    let foreign = test_config("witness_other");
+    append_history(&config, &[b"alpha", b"beta"]);
+    append_history(&foreign, &[b"alpha", b"other"]);
+    let name = "0000000000000001.seg";
+    let tail = config.storage_root.join(name);
+    fs::copy(foreign.storage_root.join(name), &tail).unwrap();
+    assert!(initialize_from_snapshot_or_replay(&config, CoordinateMapper::accepting()).is_err());
+    fs::remove_file(tail).unwrap();
+    assert!(LedgerAppendEngine::bootstrap(config.clone()).is_err());
+    assert!(initialize_from_snapshot_or_replay(&config, CoordinateMapper::accepting()).is_err());
+}
+
+#[test]
+fn valid_snapshot_envelope_cannot_replace_authoritative_state() {
+    let config = test_config("untrusted_cache");
+    append_history(&config, &[b"approved"]);
+    write_snapshot_with_root(&config, Lsn(0), &state_through(&[b"other"], 0)).unwrap();
+    let result =
+        initialize_from_snapshot_or_replay(&config, CoordinateMapper::accepting()).unwrap();
+    assert_eq!(result.state, state_through(&[b"approved"], 0));
+}

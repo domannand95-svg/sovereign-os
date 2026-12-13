@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. DEPLOYMENT EXECUTION ADAPTER & RUNTIME VERIFIER DOMAIN TYPES
@@ -52,7 +52,7 @@ pub struct RuntimeVerificationObservation {
     pub runtime_identity: String,
     pub observed_artifact_digest: Option<String>,
     pub runtime_state: RuntimeState,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,7 +165,7 @@ impl RuntimeVerifier for MockRuntimeVerifier {
             runtime_identity: runtime_identity.runtime_id.clone(),
             observed_artifact_digest: self.observed_digest.clone(),
             runtime_state: self.runtime_state.clone(),
-            observed_at: Utc::now(),
+            observed_at: Stamp::now(),
         }
     }
 }

@@ -4,6 +4,7 @@ use crate::capability::{
     issue_grant, parse_timestamp, CapabilityGrant, CapabilityRequest, CapabilityType, GrantId,
     GrantStatus, GrantValidationError, SignedEvaluation,
 };
+use crate::clock::Stamp;
 use crate::encoding::CanonicalHasher;
 use crate::identity::{AgentIdentity, AgentIdentityId, IdentityRegistry, IdentityValidationError};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -49,6 +50,7 @@ pub enum ExecutionAuthorizationError {
     GrantAdmission(GrantValidationError),
     Identity(IdentityValidationError),
     IdentityInactive,
+    EvaluationAlreadyAdmitted,
 }
 
 pub trait TrustedClock {
@@ -59,7 +61,7 @@ pub struct SystemClock;
 
 impl TrustedClock for SystemClock {
     fn now(&self) -> String {
-        chrono::Utc::now().to_rfc3339()
+        Stamp::now().to_rfc3339()
     }
 }
 
@@ -85,6 +87,9 @@ pub struct CapabilityRegistry {
     grants: HashMap<GrantId, CapabilityGrant>,
     consumed_grants: HashSet<GrantId>,
     consumed_attempts: HashSet<AttemptId>,
+    // Digests of signed evaluations already turned into a grant. In memory only:
+    // a new registry, process or restart starts empty.
+    admitted_evaluations: HashSet<String>,
     identities: IdentityRegistry,
 }
 
@@ -96,6 +101,7 @@ impl CapabilityRegistry {
             grants: HashMap::new(),
             consumed_grants: HashSet::new(),
             consumed_attempts: HashSet::new(),
+            admitted_evaluations: HashSet::new(),
             identities: IdentityRegistry::default(),
         }
     }
@@ -135,7 +141,15 @@ impl CapabilityRegistry {
         }
         let grant = issue_grant(request, evaluation, &self.policy_verifying_key, issued_at)
             .map_err(ExecutionAuthorizationError::GrantAdmission)?;
+        // One signed evaluation yields at most one grant, whatever issue time the
+        // caller supplies. Record it only once admission has fully succeeded, so a
+        // rejected attempt never uses up a legitimate evaluation.
+        if self.admitted_evaluations.contains(&grant.evaluation_digest) {
+            return Err(ExecutionAuthorizationError::EvaluationAlreadyAdmitted);
+        }
         let grant_id = grant.grant_id.clone();
+        self.admitted_evaluations
+            .insert(grant.evaluation_digest.clone());
         self.grants.insert(grant_id.clone(), grant);
         Ok(grant_id)
     }

@@ -5,9 +5,9 @@
 //!
 //! Invariant: Provider Intelligence != Authority (Δ Authority = 0)
 
-use chrono::{DateTime, Utc};
 use sha2::digest::Digest;
 use sha2::Sha256;
+use sovereign_agent_runtime::clock::Stamp;
 
 use crate::service_contract::{
     InferenceGateway, SchemaVersionV1, SessionId, Sha256Digest, TransportStatus,
@@ -40,7 +40,7 @@ impl InferenceGatewayAdapter {
         adapter_identity: impl Into<String>,
         request_payload: &str,
         outcome: RecordedTransportOutcome,
-        timestamp: DateTime<Utc>,
+        timestamp: Stamp,
     ) -> Result<InferenceGateway, InferenceGatewayError> {
         let provider_id = provider_identity.into();
         let adapter_id = adapter_identity.into();
@@ -105,7 +105,7 @@ impl InferenceGatewayAdapter {
         request_digest: &Sha256Digest,
         response_digest: Option<&Sha256Digest>,
         transport_status: TransportStatus,
-        timestamp: &DateTime<Utc>,
+        timestamp: &Stamp,
     ) -> Result<Sha256Digest, InferenceGatewayError> {
         let mut hasher = Sha256::new();
 

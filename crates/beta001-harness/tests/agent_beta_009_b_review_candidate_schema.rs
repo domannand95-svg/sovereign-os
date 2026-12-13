@@ -1,5 +1,5 @@
-use chrono::Utc;
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ReviewCandidateValidationResult {
@@ -101,7 +101,7 @@ mod review_candidate_schema_tests {
                 "principal_type": "agent"
             },
             "review_state": "COMMENTED",
-            "observed_at": Utc::now().to_rfc3339()
+            "observed_at": Stamp::now().to_rfc3339()
         })
     }
 
