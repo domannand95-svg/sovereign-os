@@ -395,7 +395,7 @@ fn s6_disconnect_restart_and_revoked_key() {
         c.ingest(Some(&fresh), &f.raw, Some(&sig))
     });
 }
-fn ordered(first: &str, fault: bool) {
+fn ordered(first: &str, fault: &str) {
     let f = Fixture::new();
     let r = receiver(&f.e, true);
     let c = r.connect();
@@ -408,12 +408,13 @@ fn ordered(first: &str, fault: bool) {
     let (reached, resume) = r.probe.stop_at(pause);
     let result = std::thread::scope(|scope| {
         let worker = scope.spawn(|| {
-            if fault {
-                f.e.writer.lock().unwrap().inject("sync", u64::MAX);
+            if fault != "none" {
+                f.e.writer.lock().unwrap().inject(fault, u64::MAX);
             }
             c.ingest(Some(&s), &f.raw, Some(&proof(&ctx, &f.raw)))
         });
-        reached.recv().unwrap();
+        // Watchdog only. Rendezvous channels, never the timeout, establish the order.
+        reached.recv_timeout(Duration::from_secs(30)).unwrap();
         if first == "expiry" {
             *r.probe.time.lock().unwrap() = Some(now + TTL);
         } else {
@@ -443,7 +444,13 @@ fn ordered(first: &str, fault: bool) {
         return;
     }
     assert_eq!(events, ["checked", "admit", "revoke", "decode", "storage"]);
-    if fault {
+    if fault == "write1" {
+        assert!(
+            matches!(result,Err(Error::Engine(EngineError::Frame(FrameError::IoError(ref why)))) if why.contains("os4-injected"))
+        );
+        assert_eq!(image(&f.e), initial);
+        assert_eq!(files(&f.e.storage_dir), before);
+    } else if fault == "sync" {
         assert!(
             matches!(result,Err(Error::Engine(EngineError::OutcomeUnknown{sequence_tick:2,execution_id,..})) if execution_id==f.p.execution_id)
         );
@@ -476,21 +483,29 @@ fn ordered(first: &str, fault: bool) {
         fs::write(copy.path().join(name), data).unwrap();
     }
     let reopened = StorageEngine::open(copy.path(), SyncPolicy::FsyncOnCommit).unwrap();
-    assert_eq!(image(&reopened), f.after);
+    assert_eq!(
+        image(&reopened),
+        if fault == "write1" { initial } else { f.after }
+    );
 }
 #[test]
 fn s6_revocation_first() {
-    ordered("revoke", false)
+    ordered("revoke", "none")
 }
 #[test]
 fn s6_admission_first() {
-    ordered("admit", false)
+    ordered("admit", "none")
 }
 #[test]
 fn s6_admission_first_unknown() {
-    ordered("admit", true)
+    ordered("admit", "sync")
 }
 #[test]
 fn s6_expiry_while_waiting() {
-    ordered("expiry", false)
+    ordered("expiry", "none")
+}
+
+#[test]
+fn s6_admission_first_definite_rejection() {
+    ordered("admit", "write1")
 }

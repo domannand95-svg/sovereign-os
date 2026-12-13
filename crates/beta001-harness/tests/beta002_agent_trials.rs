@@ -1,4 +1,4 @@
-//! Sovereign OS â€” BETA-002 Governed Agent Trial Suite
+//! Sovereign OS — BETA-002 Governed Agent Trial Suite
 //!
 //! Validates that probabilistic intelligence traverses the governance substrate
 //! without ever acquiring unmediated execution authority (\Delta Authority \equiv 0).
