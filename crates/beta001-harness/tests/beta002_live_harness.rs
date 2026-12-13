@@ -12,8 +12,8 @@
 //! - DS-B2-009: Full governed dispatch executes and commits mutation to agent-test/deepseek-result
 //! - DS-B2-010: Replaying consumed execution claim yields cached receipt with zero secondary mutation
 
-use chrono::Utc;
 use reqwest::blocking::Client;
+use sovereign_agent_runtime::clock::Stamp;
 use std::time::Duration;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -286,7 +286,7 @@ fn test_ds_b2_009_and_010_governed_dispatch_and_idempotent_replay() {
     let raw_output = r#"{"intent": "Commit DeepSeek state", "target_key": "agent-test/deepseek-result", "payload_value": "8888"}"#;
     let candidate = UntrustedProposalParser::parse(raw_output).unwrap();
 
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_ds_runner".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_ds_dispatch_001".to_string()).unwrap(),

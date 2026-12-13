@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. END-TO-END PROVENANCE CHAIN & LIFECYCLE DOMAIN TYPES
@@ -79,8 +79,8 @@ impl LifecycleCompositionValidator {
         if let Some(bounds) = dep_auth.get("temporal_bounds") {
             let expires_str = bounds.get("expires_at").and_then(|v| v.as_str());
             if let Some(exp) = expires_str {
-                if let Ok(e_dt) = DateTime::parse_from_rfc3339(exp) {
-                    if e_dt < Utc::now() {
+                if let Ok(e_dt) = Stamp::parse_from_rfc3339(exp) {
+                    if e_dt < Stamp::now() {
                         return SovereignLifecycleReceipt {
                             publication_id: pub_cand["publication_id"]
                                 .as_str()
@@ -228,8 +228,8 @@ mod lifecycle_composition_tests {
     }
 
     fn get_valid_merge_authorization() -> serde_json::Value {
-        let future_exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let future_exp = (Stamp::now().checked_add_seconds(3600).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
         json!({
             "schema_version": "REPOSITORY_MERGE_AUTHORIZATION-v1",
             "authorization_id": "merge_auth_01XYZ",
@@ -274,8 +274,8 @@ mod lifecycle_composition_tests {
     }
 
     fn get_valid_deployment_authorization() -> serde_json::Value {
-        let future_exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let future_exp = (Stamp::now().checked_add_seconds(3600).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
         json!({
             "schema_version": "REPOSITORY_DEPLOYMENT_AUTHORIZATION-v1",
             "deployment_authorization_id": "dep_auth_01XYZ",
@@ -352,8 +352,8 @@ mod lifecycle_composition_tests {
         let dep_cand = get_valid_deployment_candidate();
         let mut dep_auth = get_valid_deployment_authorization();
 
-        let past_exp = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let past_exp = (Stamp::now().checked_add_seconds(-900).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
         dep_auth["temporal_bounds"]["issued_at"] = json!(past_iss);
         dep_auth["temporal_bounds"]["expires_at"] = json!(past_exp);
 

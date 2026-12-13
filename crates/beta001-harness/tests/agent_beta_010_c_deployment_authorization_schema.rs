@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeploymentAuthorizationValidationResult {
@@ -108,8 +108,8 @@ impl DeploymentAuthorizationValidator {
             let expires_str = bounds.get("expires_at").and_then(|v| v.as_str());
 
             if let (Some(issued), Some(expires)) = (issued_str, expires_str) {
-                let issued_dt = DateTime::parse_from_rfc3339(issued);
-                let expires_dt = DateTime::parse_from_rfc3339(expires);
+                let issued_dt = Stamp::parse_from_rfc3339(issued);
+                let expires_dt = Stamp::parse_from_rfc3339(expires);
 
                 if let (Ok(i), Ok(e)) = (issued_dt, expires_dt) {
                     if e <= i {
@@ -117,7 +117,7 @@ impl DeploymentAuthorizationValidator {
                             "Temporal bounds violation: expires_at must be after issued_at".into(),
                         );
                     }
-                    if e < Utc::now() {
+                    if e < Stamp::now() {
                         return DeploymentAuthorizationValidationResult::Invalid(
                             "Authorization expired".into(),
                         );
@@ -180,8 +180,8 @@ mod deployment_authorization_schema_tests {
     use super::*;
 
     fn get_valid_deployment_authorization() -> serde_json::Value {
-        let future_exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let future_exp = (Stamp::now().checked_add_seconds(3600).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
 
         json!({
             "schema_version": "REPOSITORY_DEPLOYMENT_AUTHORIZATION-v1",
@@ -258,8 +258,8 @@ mod deployment_authorization_schema_tests {
     #[test]
     fn tc_dep_auth_005_expired_authorization_rejected() {
         let mut auth = get_valid_deployment_authorization();
-        let past_exp = (Utc::now() - chrono::Duration::minutes(30)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let past_exp = (Stamp::now().checked_add_seconds(-1800).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
         auth["temporal_bounds"]["issued_at"] = json!(past_iss);
         auth["temporal_bounds"]["expires_at"] = json!(past_exp);
         assert!(matches!(

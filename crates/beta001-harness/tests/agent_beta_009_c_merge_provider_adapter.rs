@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. MERGE PROVIDER ADAPTER & VERIFIER DOMAIN TYPES
@@ -54,7 +54,7 @@ pub struct MergeVerificationObservation {
     pub target_ref: String,
     pub observed_target_oid: Option<String>,
     pub observation_state: MergeObservationState,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -172,7 +172,7 @@ impl MergeVerifier for MockMergeVerifier {
             target_ref: target_ref.to_string(),
             observed_target_oid: self.observed_oid.clone(),
             observation_state: self.observation_state.clone(),
-            observed_at: Utc::now(),
+            observed_at: Stamp::now(),
         }
     }
 }

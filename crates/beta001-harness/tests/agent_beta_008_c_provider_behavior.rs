@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -43,7 +43,7 @@ pub enum ObservationState {
 pub struct IndependentPostObservation {
     pub observation_state: ObservationState,
     pub observed_oid: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 pub struct DispositionResolver;
@@ -124,7 +124,7 @@ pub struct RepositoryCredentialLease {
     pub lease_id: String,
     pub authorized_use_reference: String,
     pub provider: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Stamp,
 }
 
 pub struct RepositoryPublicationReceipt {
@@ -186,7 +186,7 @@ impl<'a> SovereignPublicationOrchestrator<'a> {
         if lease.authorized_use_reference != auth.authorization_id {
             return self.deny(TerminalDisposition::CredentialUnavailable);
         }
-        if lease.expires_at < Utc::now() {
+        if lease.expires_at < Stamp::now() {
             return self.deny(TerminalDisposition::CredentialUnavailable);
         }
 
@@ -287,20 +287,20 @@ impl IndependentRemoteVerifier for LibGit2ProviderFixture {
                     return IndependentPostObservation {
                         observation_state: ObservationState::Present,
                         observed_oid: Some(target.to_string()),
-                        observed_at: Utc::now(),
+                        observed_at: Stamp::now(),
                     };
                 }
             }
             return IndependentPostObservation {
                 observation_state: ObservationState::Absent,
                 observed_oid: None,
-                observed_at: Utc::now(),
+                observed_at: Stamp::now(),
             };
         }
         IndependentPostObservation {
             observation_state: ObservationState::Unreachable,
             observed_oid: None,
-            observed_at: Utc::now(),
+            observed_at: Stamp::now(),
         }
     }
 }
@@ -376,7 +376,7 @@ impl IndependentRemoteVerifier for SmartHttpServerFixture {
                     return IndependentPostObservation {
                         observation_state: ObservationState::Present,
                         observed_oid: Some(target.to_string()),
-                        observed_at: Utc::now(),
+                        observed_at: Stamp::now(),
                     };
                 }
             }
@@ -384,7 +384,7 @@ impl IndependentRemoteVerifier for SmartHttpServerFixture {
         IndependentPostObservation {
             observation_state: ObservationState::Absent,
             observed_oid: None,
-            observed_at: Utc::now(),
+            observed_at: Stamp::now(),
         }
     }
 }
@@ -510,7 +510,7 @@ mod c001_provider_tests {
             lease_id: "lease_01".into(),
             authorized_use_reference: "auth_01".into(),
             provider: "github.com".into(),
-            expires_at: Utc::now() + Duration::days(1),
+            expires_at: Stamp::now().checked_add_seconds(86400).unwrap(),
         };
 
         let orchestrator = SovereignPublicationOrchestrator {
@@ -560,7 +560,7 @@ mod c001_provider_tests {
             lease_id: "lease_02".into(),
             authorized_use_reference: "auth_02".into(),
             provider: "github.com".into(),
-            expires_at: Utc::now() + Duration::days(1),
+            expires_at: Stamp::now().checked_add_seconds(86400).unwrap(),
         };
 
         let orchestrator = SovereignPublicationOrchestrator {

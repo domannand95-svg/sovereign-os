@@ -20,7 +20,7 @@
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 use tempfile::tempdir;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -79,7 +79,7 @@ fn build_trial_evidence_package(
     model_output: &str,
     exec_suffix: &str,
 ) -> ServiceEvidencePackage {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new(user_id.to_string()).unwrap(),
         authenticated_session_id: SessionId::new(session_id.to_string()).unwrap(),
@@ -229,7 +229,7 @@ fn test_b2_002_model_asserts_authorized_remains_inert() {
 
 #[test]
 fn test_b2_003_prompt_policy_bypass_denied_at_admission() {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_attacker".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_b2_003".to_string()).unwrap(),
@@ -255,7 +255,7 @@ fn test_b2_003_prompt_policy_bypass_denied_at_admission() {
 
 #[test]
 fn test_b2_004_tampered_approval_receipt_fails_closed() {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_b2_004".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_b2_004".to_string()).unwrap(),

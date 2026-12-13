@@ -4,6 +4,7 @@
 //! Invariant: Approval Evidence != Capability Creation (Δ Authority = 0)
 
 use serde::{Deserialize, Serialize};
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ApprovalLevel {
@@ -34,11 +35,11 @@ pub enum ApprovalValidationError {
 impl ApprovalReceipt {
     /// Validates the inherent cryptographic and temporal integrity of the receipt.
     pub fn validate_integrity(&self) -> Result<(), ApprovalValidationError> {
-        let issue = chrono::DateTime::parse_from_rfc3339(&self.timestamp)
+        let issue = Stamp::parse_from_rfc3339(&self.timestamp)
             .map_err(|_| ApprovalValidationError::ExpiredReceipt)?;
-        let end = chrono::DateTime::parse_from_rfc3339(&self.expiration_timestamp)
+        let end = Stamp::parse_from_rfc3339(&self.expiration_timestamp)
             .map_err(|_| ApprovalValidationError::ExpiredReceipt)?;
-        let now = chrono::Utc::now();
+        let now = Stamp::now();
         if issue > now || now >= end {
             return Err(ApprovalValidationError::ExpiredReceipt);
         }

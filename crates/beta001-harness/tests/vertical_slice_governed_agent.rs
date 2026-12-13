@@ -10,7 +10,7 @@
 //! 7. Inter-Node Wire Protocol Replication (SOVWIRE1) & Merkle Convergence (ADAM-014)
 //! 8. Independent Cold-Start Crash Recovery Invariance (ADAM-013)
 
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 use tempfile::tempdir;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -88,7 +88,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
     // -------------------------------------------------------------------------
     // Phase 2: Ingress & Client Sanitization (ADAM-001)
     // -------------------------------------------------------------------------
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_agent_runner_01".to_string())
             .expect("Valid UserId"),

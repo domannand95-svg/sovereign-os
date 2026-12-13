@@ -3,8 +3,6 @@
 //! Validates the complete pipeline: admission gates, evidence packaging,
 //! deterministic dispatch, transaction isolation, transition lineage, and authority invariance.
 
-use chrono::Utc;
-
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
 use beta001_harness::dispatch::{
     DeterministicDispatcher, DeterministicExecutionContext, DeterministicWorker, ExecutionOutcome,
@@ -19,13 +17,14 @@ use beta001_harness::service_contract::{
     SchemaVersionV1, SessionId, Sha256Digest, UserId,
 };
 use beta001_harness::state::{compute_genesis_transition_root, StateMutation, StateTree};
+use sovereign_agent_runtime::clock::Stamp;
 
 fn build_governed_evidence_package(
     user_name: &str,
     session_str: &str,
     intent_str: &str,
 ) -> ServiceEvidencePackage {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new(user_name.to_string()).unwrap(),
         authenticated_session_id: SessionId::new(session_str.to_string()).unwrap(),

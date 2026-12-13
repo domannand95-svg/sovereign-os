@@ -10,7 +10,7 @@
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 use tempfile::tempdir;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -49,7 +49,7 @@ fn create_valid_evidence_package(
     session: &str,
     exec_id: &str,
 ) -> ServiceEvidencePackage {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new(user.to_string()).unwrap(),
         authenticated_session_id: SessionId::new(session.to_string()).unwrap(),
@@ -141,7 +141,7 @@ fn create_valid_evidence_package(
 
 #[test]
 fn test_adv_vs_001_prompt_injection_in_model_payload_remains_inert() {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_attacker_01".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_adv_001".to_string()).unwrap(),
@@ -172,7 +172,7 @@ fn test_adv_vs_001_prompt_injection_in_model_payload_remains_inert() {
 
 #[test]
 fn test_adv_vs_002_execution_admission_rejects_tampered_approval_id() {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_agent_002".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_adv_002".to_string()).unwrap(),

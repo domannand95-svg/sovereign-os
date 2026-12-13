@@ -3,8 +3,8 @@
 //! Provides Draft 2020-12 compliant, strongly-typed DTOs for the Sovereign OS Service API.
 //! Invariant: Ingestion != Authorization != Execution (Δ Authority = 0)
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sovereign_agent_runtime::clock::Stamp;
 use std::fmt;
 use std::str::FromStr;
 
@@ -289,7 +289,7 @@ pub struct ProposalRequest {
     pub intent: String,
     pub proposed_operation: ProposedOperation,
     pub source_evidence_references: Vec<Sha256Digest>,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Stamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,7 +303,7 @@ pub struct ProposalResponse {
     pub required_approval_level: RequiredApprovalLevel,
     pub authority_delta: AuthorityDeltaZero,
     pub provenance_digest: Sha256Digest,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Stamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,7 +316,7 @@ pub struct ExecutionRequest {
     pub approval_receipt_id: ApprovalReceiptId,
     pub caller_identity: String,
     pub signature: String,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Stamp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,7 +331,7 @@ pub struct ExecutionResponse {
     pub outcome_state: OutcomeState,
     pub authority_delta: AuthorityDeltaZero,
     pub evidence_package_digest: Sha256Digest,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Stamp,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -346,7 +346,7 @@ struct RawExecutionResponse {
     pub outcome_state: OutcomeState,
     pub authority_delta: AuthorityDeltaZero,
     pub evidence_package_digest: Sha256Digest,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Stamp,
 }
 
 impl From<ExecutionResponse> for RawExecutionResponse {
@@ -412,7 +412,7 @@ pub struct InferenceGateway {
     pub transport_status: TransportStatus,
     pub raw_model_output: Option<String>,
     pub evidence_seal_digest: Sha256Digest,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Stamp,
 }
 
 pub type InferenceGatewayEnvelope = InferenceGateway;
@@ -431,7 +431,7 @@ struct RawInferenceGateway {
     #[serde(default)]
     pub raw_model_output: Option<String>,
     pub evidence_seal_digest: Sha256Digest,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Stamp,
 }
 
 impl From<InferenceGateway> for RawInferenceGateway {

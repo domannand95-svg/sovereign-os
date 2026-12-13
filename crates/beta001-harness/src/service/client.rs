@@ -5,10 +5,10 @@
 //!
 //! Invariant: Sanitization != Trust (Δ Authority = 0)
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::digest::Digest;
 use sha2::Sha256;
+use sovereign_agent_runtime::clock::Stamp;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::service_contract::{ProposalRequest, SessionId, Sha256Digest, UserId};
@@ -26,8 +26,8 @@ pub enum ClientSanitizationError {
         authenticated_session: String,
     },
     TimestampSkewExceeded {
-        client_time: DateTime<Utc>,
-        server_time: DateTime<Utc>,
+        client_time: Stamp,
+        server_time: Stamp,
         skew_seconds: i64,
     },
     IntentPayloadExceeded {
@@ -55,7 +55,7 @@ pub struct SanitizedProposalRequest {
     pub raw_intent_digest: Sha256Digest,
     pub normalized_intent: String,
     pub normalized_intent_digest: Sha256Digest,
-    pub server_intake_timestamp: DateTime<Utc>,
+    pub server_intake_timestamp: Stamp,
 }
 
 pub struct ClientSanitizer;
@@ -65,7 +65,7 @@ impl ClientSanitizer {
     pub fn sanitize_proposal_request(
         req: ProposalRequest,
         auth_ctx: &AuthenticatedClientContext,
-        server_intake_time: DateTime<Utc>,
+        server_intake_time: Stamp,
     ) -> Result<SanitizedProposalRequest, ClientSanitizationError> {
         // 1. Authenticated Session & Identity Context Binding (D011-005)
         if req.user_id != auth_ctx.authenticated_user_id
@@ -97,7 +97,7 @@ impl ClientSanitizer {
         }
 
         // 3. Injected Server Clock Skew Check (D011-002)
-        let skew = (req.timestamp - server_intake_time).num_seconds().abs();
+        let skew = req.timestamp.whole_seconds_since(server_intake_time).abs();
         if skew > MAX_ALLOWED_CLOCK_SKEW_SECONDS {
             return Err(ClientSanitizationError::TimestampSkewExceeded {
                 client_time: req.timestamp,

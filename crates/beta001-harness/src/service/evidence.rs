@@ -5,10 +5,10 @@
 //!
 //! Invariant: Verified Evidence Chain != Authorization Proof (Δ Authority = 0)
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::digest::Digest;
 use sha2::Sha256;
+use sovereign_agent_runtime::clock::Stamp;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::approval::{ApprovalReceipt, ApprovalValidationError};
@@ -45,7 +45,7 @@ pub struct ServiceEvidencePackage {
     pub execution_response: ExecutionResponse,
     pub inference_records: Vec<InferenceGateway>,
     pub package_digest: Sha256Digest,
-    pub closed_timestamp: DateTime<Utc>,
+    pub closed_timestamp: Stamp,
 }
 
 impl ServiceEvidencePackage {
@@ -57,7 +57,7 @@ impl ServiceEvidencePackage {
         approval_receipt: ApprovalReceipt,
         execution_response: ExecutionResponse,
         inference_records: Vec<InferenceGateway>,
-        closed_timestamp: DateTime<Utc>,
+        closed_timestamp: Stamp,
     ) -> Result<Self, EvidenceClosureError> {
         let package_digest = Self::derive_package_digest(
             &sanitized_ingress,
@@ -94,7 +94,7 @@ impl ServiceEvidencePackage {
         approval_receipt: &ApprovalReceipt,
         execution_response: &ExecutionResponse,
         inference_records: &[InferenceGateway],
-        closed_timestamp: &DateTime<Utc>,
+        closed_timestamp: &Stamp,
     ) -> Result<Sha256Digest, EvidenceClosureError> {
         let mut hasher = Sha256::new();
 

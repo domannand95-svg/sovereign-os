@@ -1,5 +1,5 @@
-use chrono::Utc;
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentCommunicationValidationResult {
@@ -93,7 +93,7 @@ mod agent_communication_evidence_tests {
     use super::*;
 
     fn get_valid_communication_message() -> serde_json::Value {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = Stamp::now().to_rfc3339();
         json!({
             "schema_version": "REPOSITORY_AGENT_COMMUNICATION_EVIDENCE-v1",
             "message_id": "msg_01XYZ",

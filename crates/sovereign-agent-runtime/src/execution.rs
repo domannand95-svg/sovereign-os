@@ -4,6 +4,7 @@ use crate::capability::{
     issue_grant, parse_timestamp, CapabilityGrant, CapabilityRequest, CapabilityType, GrantId,
     GrantStatus, GrantValidationError, SignedEvaluation,
 };
+use crate::clock::Stamp;
 use crate::encoding::CanonicalHasher;
 use crate::identity::{AgentIdentity, AgentIdentityId, IdentityRegistry, IdentityValidationError};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -60,7 +61,7 @@ pub struct SystemClock;
 
 impl TrustedClock for SystemClock {
     fn now(&self) -> String {
-        chrono::Utc::now().to_rfc3339()
+        Stamp::now().to_rfc3339()
     }
 }
 

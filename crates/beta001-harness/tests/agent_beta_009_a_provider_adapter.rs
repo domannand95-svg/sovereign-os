@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. PR PROVIDER ADAPTER & VERIFIER DOMAIN TYPES
@@ -47,7 +47,7 @@ pub struct PullRequestVerificationObservation {
     pub verification_state: PullRequestVerificationState,
     pub observed_source_ref: Option<String>,
     pub observed_target_ref: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,14 +169,14 @@ impl PullRequestVerifier for MockVerifier {
                 verification_state: PullRequestVerificationState::Absent,
                 observed_source_ref: None,
                 observed_target_ref: None,
-                observed_at: Utc::now(),
+                observed_at: Stamp::now(),
             };
         }
         PullRequestVerificationObservation {
             verification_state: PullRequestVerificationState::Present,
             observed_source_ref: Some(self.actual_source.clone()),
             observed_target_ref: Some(self.actual_target.clone()),
-            observed_at: Utc::now(),
+            observed_at: Stamp::now(),
         }
     }
 }

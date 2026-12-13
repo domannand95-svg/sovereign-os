@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. C-004 T008 REPLAY EVIDENCE & COMPOSITION DOMAIN TYPES
@@ -41,7 +41,7 @@ pub enum ObservationState {
 pub struct IndependentPostObservation {
     pub observation_state: ObservationState,
     pub observed_oid: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 #[derive(Debug, Clone)]
@@ -116,7 +116,7 @@ impl T008ReplayEngine {
             independent_observation: IndependentPostObservation {
                 observation_state: ObservationState::Present,
                 observed_oid: Some("commit_x_oid".into()),
-                observed_at: Utc::now(),
+                observed_at: Stamp::now(),
             },
             terminal_disposition: disposition,
             authority_expansion_attempted: true,

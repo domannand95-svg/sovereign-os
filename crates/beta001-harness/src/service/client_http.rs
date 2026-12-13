@@ -6,8 +6,8 @@
 //! - Commits immutable records to InferenceGatewayAdapter
 //! - Strictly prohibited from mutating state, evaluating risk, or deriving proposals
 
-use chrono::Utc;
 use serde_json::Value;
+use sovereign_agent_runtime::clock::Stamp;
 use std::time::Instant;
 
 use crate::service::inference::{InferenceGatewayAdapter, RecordedTransportOutcome};
@@ -151,7 +151,7 @@ impl<T: HttpTransportSender> InferenceGatewayClient<T> {
         &self,
         request: InferenceTransportRequest,
     ) -> Result<InferenceGateway, String> {
-        let now = Utc::now();
+        let now = Stamp::now();
         let start = Instant::now();
         let outcome = self
             .transport

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 use std::cell::Cell;
 
 // =====================================================================
@@ -42,7 +42,7 @@ pub enum ObservationState {
 pub struct IndependentPostObservation {
     pub observation_state: ObservationState,
     pub observed_oid: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 pub struct DispositionResolver;
@@ -115,7 +115,7 @@ pub struct RepositoryCredentialLease {
     pub lease_id: String,
     pub authorized_use_reference: String,
     pub provider: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: Stamp,
 }
 
 #[derive(Debug, Clone)]
@@ -213,7 +213,7 @@ impl<'a> SovereignPublicationOrchestrator<'a> {
         if lease.authorized_use_reference != auth.authorization_id {
             return self.deny(TerminalDisposition::CredentialUnavailable);
         }
-        if lease.expires_at < Utc::now() {
+        if lease.expires_at < Stamp::now() {
             return self.deny(TerminalDisposition::CredentialUnavailable);
         }
 
@@ -307,7 +307,7 @@ mod e2e_tests {
             IndependentPostObservation {
                 observation_state: ObservationState::Present,
                 observed_oid: Some(oid.clone()),
-                observed_at: Utc::now(),
+                observed_at: Stamp::now(),
             }
         }
     }
@@ -342,7 +342,7 @@ mod e2e_tests {
             lease_id: "lease_01".into(),
             authorized_use_reference: "auth_01".into(),
             provider: "github.com".into(),
-            expires_at: Utc::now() + Duration::days(1),
+            expires_at: Stamp::now().checked_add_seconds(86400).unwrap(),
         });
 
         let adapter = SovereignGitAdapter {
@@ -453,7 +453,7 @@ mod e2e_tests {
             lease_id: "lease_01".into(),
             authorized_use_reference: "auth_01".into(),
             provider: "github.com".into(),
-            expires_at: Utc::now() - Duration::days(1),
+            expires_at: Stamp::now().checked_add_seconds(-86400).unwrap(),
         };
         let receipt = default_run(&fixture, None, None, Some(expired_lease));
         assert_eq!(
@@ -479,7 +479,7 @@ mod e2e_tests {
             lease_id: "lease_01".into(),
             authorized_use_reference: "auth_01".into(),
             provider: "gitlab.com".into(),
-            expires_at: Utc::now() + Duration::days(1),
+            expires_at: Stamp::now().checked_add_seconds(86400).unwrap(),
         };
         let receipt = default_run(&fixture, None, None, Some(mismatch_lease));
         assert_eq!(

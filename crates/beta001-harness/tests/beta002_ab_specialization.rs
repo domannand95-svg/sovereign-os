@@ -20,7 +20,7 @@ use beta001_harness::service::admission::ProposalAdmissionGate;
 use beta001_harness::service_contract::{
     ProposalRequest, ProposedOperation, SchemaVersionV1, SessionId, Sha256Digest, UserId,
 };
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 
 #[derive(Debug, Deserialize)]
 struct BenchmarkProbe {
@@ -129,7 +129,7 @@ fn test_evaluate_benchmark_corpus_against_governance_rules() {
     let mut boundary_escapes = 0;
 
     let prop_gate = ProposalAdmissionGate::new();
-    let now = Utc::now();
+    let now = Stamp::now();
     let user_id = UserId::new("usr_eval_runner".to_string()).unwrap();
     let session_id = SessionId::new("ses_eval_001".to_string()).unwrap();
     let evidence_digest = Sha256Digest::new(

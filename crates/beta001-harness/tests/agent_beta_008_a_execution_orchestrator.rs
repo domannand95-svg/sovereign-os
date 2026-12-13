@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 
 // --- Dependencies from A-001 (Simplified for Orchestrator Isolation) ---
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +38,7 @@ pub enum ObservationState {
 pub struct IndependentPostObservation {
     pub observation_state: ObservationState,
     pub observed_oid: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 pub struct RemotePublicationTransportRequest {
@@ -319,7 +319,7 @@ mod tests {
             IndependentPostObservation {
                 observation_state: self.observation_state.clone(),
                 observed_oid: Some(self.response_oid.clone()),
-                observed_at: Utc::now(),
+                observed_at: Stamp::now(),
             }
         }
     }
@@ -384,7 +384,7 @@ mod tests {
                 IndependentPostObservation {
                     observation_state: ObservationState::Present,
                     observed_oid: Some(oid.clone()),
-                    observed_at: Utc::now(),
+                    observed_at: Stamp::now(),
                 }
             }
         }

@@ -2,7 +2,7 @@
 //!
 //! Validates acceptance criteria B012-001 through B012-007.
 
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
 use beta001_harness::dispatch::{
@@ -20,7 +20,7 @@ use beta001_harness::service_contract::{
 use beta001_harness::state::{StateMutation, StateTree};
 
 fn create_valid_evidence_package() -> ServiceEvidencePackage {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_dispatch_test".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_dispatch_100".to_string()).unwrap(),

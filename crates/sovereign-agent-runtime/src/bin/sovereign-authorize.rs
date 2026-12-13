@@ -5,6 +5,7 @@ use sovereign_agent_runtime::capability::{
     derive_request_id, CapabilityRequest, CapabilityScope, CapabilityType, EvaluationResult,
     PolicyAuthority, RequestId, RequestStatus,
 };
+use sovereign_agent_runtime::clock::Stamp;
 use sovereign_agent_runtime::execution::CapabilityRegistry;
 use sovereign_agent_runtime::identity::{
     derive_identity_id, AgentClass, AgentIdentity, AgentIdentityStatus, Digest as IdentityDigest,
@@ -294,9 +295,12 @@ fn authorize(raw: &[u8]) -> Result<Receipt, String> {
     }
     let proposal_digest = Sha256::digest(raw);
     let proposal_sha256 = hex::encode(proposal_digest);
-    let issued = chrono::Utc::now();
+    let issued = Stamp::now();
     let issued_at = issued.to_rfc3339();
-    let expires_at = (issued + chrono::Duration::seconds(ttl_seconds)).to_rfc3339();
+    let expires_at = issued
+        .checked_add_seconds(ttl_seconds)
+        .ok_or("grant expiry out of range")?
+        .to_rfc3339();
     let signing_key = SigningKey::from_bytes(&seed);
     let authority = PolicyAuthority::from_seed(policy_id.clone(), seed);
     let capability_type = CapabilityType::Write;

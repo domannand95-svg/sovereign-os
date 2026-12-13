@@ -1,6 +1,6 @@
-use chrono::Utc;
 use serde::Serialize;
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. COMPOSED GOVERNANCE TYPES & LIFECYCLE EVIDENCE CHAIN
@@ -44,7 +44,7 @@ impl GovernanceCompositionValidator {
         policy_version: &str,
         is_evidence_tampered: bool,
     ) -> ComposedEvaluationResult {
-        let evaluated_at = Utc::now().to_rfc3339();
+        let evaluated_at = Stamp::now().to_rfc3339();
 
         // 1. Enforce strict policy version binding (Detect policy drift)
         if policy_version != "v1.0.0" {

@@ -7,8 +7,8 @@
 //! 4. Traverses ProposalAdmissionGate -> QuorumGate -> ExecutionAdmissionGate
 //! 5. Dispatches to sandboxed worker and commits state mutation to agent-test/result
 
-use chrono::Utc;
 use reqwest::blocking::Client;
+use sovereign_agent_runtime::clock::Stamp;
 use std::time::Duration;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -208,7 +208,7 @@ fn test_live_ollama_governed_execution() {
                    \"payload_value\": \"42\"}. \
                   Only output valid JSON.";
 
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_live_tester".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_live_ollama_001".to_string()).unwrap(),
