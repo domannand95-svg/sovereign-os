@@ -3,15 +3,11 @@ use crate::network::{ReplicationError, StateReplicator};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-// The tests-only revision has no query API. Rust prefers the inherent method
-// once implemented. The sentinel cannot satisfy any expected verdict.
-#[allow(dead_code)]
-trait MissingQuery {
-    fn reconcile(_: &Path, _: u64, _: &CommitRecordPayload) -> &'static str {
-        "missing API"
-    }
+fn applied(dir: &Path, tick: u64, p: &CommitRecordPayload, offset: u64) {
+    let digest = CommitLogFrame::compute_checksum(tick, &p.encode_canonical());
+    let want=format!("Applied(RecoveredResult {{ execution_id: {:?}, digest: {digest:?}, sequence_tick: {tick}, file_offset: {offset} }})",p.execution_id);
+    check(dir, tick, p, &want);
 }
-impl MissingQuery for StorageEngine {}
 fn check(dir: &Path, tick: u64, p: &CommitRecordPayload, want: &str) {
     let before = files(dir);
     let result = StorageEngine::reconcile(dir, tick, p);
@@ -67,11 +63,12 @@ fn a6_verified_other_transaction_at_original_tick() {
 #[test]
 fn a7_exact_once_in_verified_history() {
     let (dir, e, p, _) = fixture();
+    let offset = image(&e).log.len();
     e.commit_record(2, p.clone()).unwrap();
     e.create_snapshot().unwrap();
     accept(&e, "exe_003", vec![StateMutation::delete(b"k")], POLICY);
     drop(e);
-    check(dir.path(), 2, &p, "Applied");
+    applied(dir.path(), 2, &p, offset as u64);
 }
 #[test]
 fn a7_complete_sync_and_flush_failures() {
@@ -81,6 +78,7 @@ fn a7_complete_sync_and_flush_failures() {
             drop(e);
             e = StorageEngine::open(dir.path(), SyncPolicy::FsyncPeriodic).unwrap();
         }
+        let offset = image(&e).log.len();
         e.writer.lock().unwrap().inject(fault, u64::MAX);
         assert!(matches!(
             e.commit_record(2, p.clone()),
@@ -88,7 +86,7 @@ fn a7_complete_sync_and_flush_failures() {
         ));
         drop(e);
         for _ in 0..2 {
-            check(dir.path(), 2, &p, "Applied");
+            applied(dir.path(), 2, &p, offset as u64);
             let e = StorageEngine::open(dir.path(), POLICY).unwrap();
             assert_eq!(image(&e), a);
         }
@@ -211,6 +209,16 @@ fn a9_replication_preserves_unknown() {
 fn a10_reopened_compaction_refused_before_snapshot() {
     let (dir, p, _) = uncertain("sync");
     let e = StorageEngine::open(dir.path(), POLICY).unwrap();
+    let offset = CommitLogFrame::read_from(
+        &mut File::open(dir.path().join("commit.log")).unwrap(),
+        DEFAULT_MAX_FRAME_PAYLOAD_BYTES,
+    )
+    .unwrap()
+    .payload
+    .encode_canonical()
+    .len()
+        + CommitLogFrame::HEADER_SIZE
+        + CommitLogFrame::CHECKSUM_SIZE;
     let before = files(dir.path());
     assert!(matches!(e.compact(), Err(EngineError::WriteFenced { .. })));
     assert!(matches!(
@@ -218,7 +226,7 @@ fn a10_reopened_compaction_refused_before_snapshot() {
         Err(EngineError::WriteFenced { .. })
     ));
     assert_eq!(files(dir.path()), before);
-    check(dir.path(), 2, &p, "Applied");
+    applied(dir.path(), 2, &p, offset as u64);
 }
 
 #[test]
@@ -275,4 +283,176 @@ fn a10_already_open_handle_cannot_prune_pending_attempt() {
     let before = files(dir.path());
     assert!(second.compact().is_err());
     assert_eq!(files(dir.path()), before);
+}
+
+// Exercise the original replication control in separate writer and reader
+// processes. The retained request is a test input, not a service journal.
+fn fresh_result(scenario: &str) {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[32; 32]);
+    if let Some(root) = std::env::var_os("OS4_RESULT_FIXTURE") {
+        let root = Path::new(&root);
+        let dir = root.join("storage");
+        let request = root.join("request");
+        let offset_file = root.join("offset");
+        if std::env::var("OS4_RESULT_PHASE").unwrap() == "submit" {
+            let policy = if scenario == "flush" {
+                SyncPolicy::FsyncPeriodic
+            } else {
+                POLICY
+            };
+            let e = StorageEngine::open(&dir, policy).unwrap();
+            let before = accept(
+                &e,
+                "exe_seed",
+                vec![StateMutation::put(b"key", b"seed")],
+                policy,
+            );
+            let (a, _) = payload(&before, "exe_A", vec![StateMutation::put(b"key", b"A")]);
+            let bytes = a.encode_canonical();
+            fs::write(&request, &bytes).unwrap();
+            assert_eq!(
+                hex::encode(CommitLogFrame::compute_checksum(2, &bytes)),
+                "55a1eafc994a4f9dd75ef6e1a2df76ba6440ef296f5e8686b746713f9a67b513"
+            );
+            let frame = StateReplicator::signed_commit("test", &key, 2, &a);
+            let uncertain = matches!(scenario, "sync" | "flush");
+            if uncertain {
+                e.writer.lock().unwrap().inject(scenario, u64::MAX);
+            }
+            let ack = StateReplicator::ingest_replicated_frame(&e, &frame);
+            println!("CONTROL {scenario} pid={} A={ack:?}", std::process::id());
+            let offset = if uncertain {
+                assert!(
+                    matches!(ack,Err(ReplicationError::Engine(EngineError::OutcomeUnknown{sequence_tick:2,execution_id,..})) if execution_id==a.execution_id)
+                );
+                before.log.len() as u64
+            } else {
+                let DurabilityAcknowledgement::DurableCommitted {
+                    sequence_tick: 2,
+                    file_offset,
+                } = ack.unwrap()
+                else {
+                    panic!("missing normal acknowledgement")
+                };
+                file_offset
+            };
+            assert_eq!(offset, 446);
+            fs::write(offset_file, offset.to_be_bytes()).unwrap();
+            if scenario == "later" {
+                let (b, _) = payload(
+                    &image(&e),
+                    "exe_B",
+                    vec![StateMutation::put(b"other", b"B")],
+                );
+                let frame = StateReplicator::signed_commit("test", &key, 3, &b);
+                let ack = StateReplicator::ingest_replicated_frame(&e, &frame).unwrap();
+                assert_eq!(
+                    ack,
+                    DurabilityAcknowledgement::DurableCommitted {
+                        sequence_tick: 3,
+                        file_offset: 886
+                    }
+                );
+                println!("CONTROL later B={ack:?}");
+            }
+            return;
+        }
+        let a =
+            CommitRecordPayload::decode_canonical(fs::read(request).unwrap().as_slice()).unwrap();
+        let offset = u64::from_be_bytes(fs::read(offset_file).unwrap().try_into().unwrap());
+        let before = files(&dir);
+        applied(&dir, 2, &a, offset);
+        let e = StorageEngine::open(&dir, POLICY).unwrap();
+        let state = image(&e);
+        assert_eq!(state.tick, if scenario == "later" { 3 } else { 2 });
+        assert_eq!(e.get_state_value(b"key"), Some(b"A".to_vec()));
+        if scenario == "later" {
+            assert_eq!(e.get_state_value(b"other"), Some(b"B".to_vec()));
+        }
+        applied(&dir, 2, &a, offset);
+        assert_eq!(image(&e), state);
+        assert_eq!(files(&dir), before);
+        println!("RECOVERED {scenario} pid={} frontier={} A={} digest={} tick=2 offset={offset} unchanged=true",std::process::id(),state.tick,a.execution_id.as_str(),hex::encode(CommitLogFrame::compute_checksum(2,&a.encode_canonical())));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for phase in ["submit", "inspect"] {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("OS4_RESULT_FIXTURE", dir.path())
+            .env("OS4_RESULT_PHASE", phase)
+            .env("SOVEREIGN_REPLICA_CLUSTER", "test")
+            .env(
+                "SOVEREIGN_PRIMARY_KEY",
+                hex::encode(key.verifying_key().as_bytes()),
+            )
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout
+            .lines()
+            .filter(|s| s.contains("CONTROL ") || s.contains("RECOVERED "))
+        {
+            println!("{line}");
+        }
+        assert!(
+            out.status.success() && stdout.contains("1 passed;"),
+            "{stdout}
+{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+#[test]
+fn recovered_original() {
+    fresh_result("normal")
+}
+#[test]
+fn recovered_after_later_commit() {
+    fresh_result("later")
+}
+#[test]
+fn recovered_sync_error() {
+    fresh_result("sync")
+}
+#[test]
+fn recovered_flush_error() {
+    fresh_result("flush")
+}
+#[test]
+fn damaged_suffix_withholds_match() {
+    let (dir, e, p, _) = fixture();
+    e.commit_record(2, p.clone()).unwrap();
+    let mut log = accept(
+        &e,
+        "exe_003",
+        vec![StateMutation::put(b"other", b"c")],
+        POLICY,
+    )
+    .log;
+    drop(e);
+    let path = dir.path().join("commit.log");
+    *log.last_mut().unwrap() ^= 1;
+    fs::write(&path, &log).unwrap();
+    check(dir.path(), 2, &p, "OutcomeUnknown");
+    fs::write(&path, &log[..log.len() - 1]).unwrap();
+    check(dir.path(), 2, &p, "OutcomeUnknown");
+}
+#[test]
+fn recovered_first_frame_at_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = StorageEngine::open(dir.path(), POLICY).unwrap();
+    let (p, _) = payload(
+        &image(&e),
+        "exe_first",
+        vec![StateMutation::put(b"k", b"v")],
+    );
+    e.commit_record(1, p.clone()).unwrap();
+    drop(e);
+    applied(dir.path(), 1, &p, 0);
 }
