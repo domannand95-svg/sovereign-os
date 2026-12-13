@@ -3,10 +3,11 @@
 //! Coordinates state tree hydration from verified snapshots and commit logs,
 //! manages append-only durability frontiers, and enforces the 9-step crash-safe compaction rule.
 
+use crate::service_contract::ExecutionId;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use super::frame::{CommitLogFrame, CommitRecordPayload, FrameError};
 use super::log::{
@@ -21,9 +22,22 @@ pub enum EngineError {
     Snapshot(SnapshotError),
     Recovery(RecoveryError),
     Frame(FrameError),
-    SequenceRegression { expected: u64, attempted: u64 },
+    SequenceRegression {
+        expected: u64,
+        attempted: u64,
+    },
     StateDivergence(String),
     IoError(String),
+    /// Bytes reached the log but the append failed. Do not retry blindly.
+    OutcomeUnknown {
+        execution_id: ExecutionId,
+        sequence_tick: u64,
+        cause: FrameError,
+    },
+    /// This operation did not run. A prior append left this engine fenced.
+    WriteFenced {
+        execution_id: ExecutionId,
+    },
 }
 
 impl From<SnapshotError> for EngineError {
@@ -61,6 +75,22 @@ impl std::fmt::Display for EngineError {
                 )
             }
             Self::StateDivergence(e) => write!(f, "State divergence: {}", e),
+            Self::OutcomeUnknown {
+                execution_id,
+                sequence_tick,
+                cause,
+            } => write!(
+                f,
+                "Commit outcome unknown for {} at tick {}: {}",
+                execution_id.as_str(),
+                sequence_tick,
+                cause
+            ),
+            Self::WriteFenced { execution_id } => write!(
+                f,
+                "Storage write fenced pending reconciliation of {}",
+                execution_id.as_str()
+            ),
             Self::IoError(e) => write!(f, "Storage engine I/O error: {}", e),
         }
     }
@@ -76,6 +106,9 @@ pub struct CompactionReport {
 }
 
 pub struct StorageEngine {
+    // Outermost lock for every persistent mutation. Hold it through publication
+    // or fencing so queued operations cannot pass a stale pre-append check.
+    write_gate: Mutex<Option<ExecutionId>>,
     storage_dir: PathBuf,
     log_path: PathBuf,
     writer: Mutex<CommitLogWriter>,
@@ -125,6 +158,7 @@ impl StorageEngine {
         let writer = CommitLogWriter::open(&log_path, policy)?;
 
         Ok(Self {
+            write_gate: Mutex::new(None),
             storage_dir: dir_buf,
             log_path,
             writer: Mutex::new(writer),
@@ -136,12 +170,25 @@ impl StorageEngine {
         })
     }
 
-    /// Appends a verified commit record, advances state and lineage, and satisfies durability frontier.
+    fn begin_write(&self) -> Result<MutexGuard<'_, Option<ExecutionId>>, EngineError> {
+        let guard = self.write_gate.lock().unwrap();
+        if let Some(id) = guard.as_ref() {
+            return Err(EngineError::WriteFenced {
+                execution_id: id.clone(),
+            });
+        }
+        Ok(guard)
+    }
+
+    /// Only definite rejections permit a subsequent write on this engine.
+    /// OutcomeUnknown fences further writes, including snapshots and compaction.
+    /// Reopening alone does not establish whether the original operation applied.
     pub fn commit_record(
         &self,
         sequence_tick: u64,
         payload: CommitRecordPayload,
     ) -> Result<DurabilityAcknowledgement, EngineError> {
+        let mut gate = self.begin_write()?;
         let mut tree_guard = self.tree.lock().unwrap();
         let mut tick_guard = self.sequence_tick.lock().unwrap();
         let mut trans_guard = self.transition_root.lock().unwrap();
@@ -181,7 +228,19 @@ impl StorageEngine {
         }
 
         // Persist frame with durability guarantee
-        let ack = writer_guard.append(sequence_tick, payload.clone())?;
+        let mut wrote = false;
+        let ack = match writer_guard.append_tracked(sequence_tick, payload.clone(), &mut wrote) {
+            Ok(ack) => ack,
+            Err(cause) if wrote => {
+                *gate = Some(payload.execution_id.clone());
+                return Err(EngineError::OutcomeUnknown {
+                    execution_id: payload.execution_id,
+                    sequence_tick,
+                    cause,
+                });
+            }
+            Err(cause) => return Err(EngineError::Frame(cause)),
+        };
 
         *tree_guard = staged;
         *tick_guard = sequence_tick;
@@ -192,6 +251,7 @@ impl StorageEngine {
 
     /// Creates and publishes a verified, durable state snapshot at the current sequence tick.
     pub fn create_snapshot(&self) -> Result<SnapshotManifest, EngineError> {
+        let _gate = self.begin_write()?;
         let tree_guard = self.tree.lock().unwrap();
         let tick = *self.sequence_tick.lock().unwrap();
         let trans_root = self.transition_root.lock().unwrap().clone();
@@ -207,6 +267,7 @@ impl StorageEngine {
 
     /// Executes crash-safe compaction: creates snapshot, prunes subsumed commit log prefix, and syncs directory.
     pub fn compact(&self) -> Result<CompactionReport, EngineError> {
+        let _gate = self.begin_write()?;
         let mut writer_guard = self.writer.lock().unwrap();
         let tree_guard = self.tree.lock().unwrap();
         let current_tick = *self.sequence_tick.lock().unwrap();

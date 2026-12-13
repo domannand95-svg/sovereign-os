@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::service_contract::{ExecutionId, Sha256Digest};
 use crate::state::{compute_delta_digest, compute_transition_root, StateMutation};

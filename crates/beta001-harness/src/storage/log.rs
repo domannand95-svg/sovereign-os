@@ -31,6 +31,25 @@ pub enum DurabilityAcknowledgement {
     },
 }
 
+// Observe each individual write, including a successful prefix before a
+// later error from write_all. Write::write returning Err consumed no bytes.
+struct TrackedWrite<'a, W> {
+    inner: &'a mut W,
+    wrote: &'a mut bool,
+}
+
+impl<W: Write> Write for TrackedWrite<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(bytes)?;
+        *self.wrote |= n != 0;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 pub struct CommitLogWriter {
     path: PathBuf,
     file: Mutex<File>,
@@ -73,6 +92,16 @@ impl CommitLogWriter {
         sequence_tick: u64,
         payload: CommitRecordPayload,
     ) -> Result<DurabilityAcknowledgement, FrameError> {
+        self.append_tracked(sequence_tick, payload, &mut false)
+    }
+
+    pub(super) fn append_tracked(
+        &self,
+        sequence_tick: u64,
+        payload: CommitRecordPayload,
+        wrote: &mut bool,
+    ) -> Result<DurabilityAcknowledgement, FrameError> {
+        *wrote = false;
         let mut file_guard = self.file.lock().unwrap();
         let mut tick_guard = self.current_tick.lock().unwrap();
         #[cfg(test)]
@@ -104,30 +133,33 @@ impl CommitLogWriter {
         let start_offset = file_guard
             .seek(SeekFrom::End(0))
             .map_err(|e| FrameError::IoError(e.to_string()))?;
-        frame.write_to(&mut *file_guard)?;
+        frame.write_to(TrackedWrite {
+            inner: &mut *file_guard,
+            wrote,
+        })?;
 
-        *tick_guard = sequence_tick;
-
-        match self.policy {
+        let ack = match self.policy {
             SyncPolicy::FsyncOnCommit | SyncPolicy::FsyncAlways => {
                 file_guard
                     .sync_all()
                     .map_err(|e| FrameError::IoError(e.to_string()))?;
-                Ok(DurabilityAcknowledgement::DurableCommitted {
+                DurabilityAcknowledgement::DurableCommitted {
                     sequence_tick,
                     file_offset: start_offset,
-                })
+                }
             }
             SyncPolicy::FsyncPeriodic => {
                 file_guard
                     .flush()
                     .map_err(|e| FrameError::IoError(e.to_string()))?;
-                Ok(DurabilityAcknowledgement::CommittedInMemory {
+                DurabilityAcknowledgement::CommittedInMemory {
                     sequence_tick,
                     file_offset: start_offset,
-                })
+                }
             }
-        }
+        };
+        *tick_guard = sequence_tick;
+        Ok(ack)
     }
 
     /// Explicitly flushes and syncs userspace buffers to underlying non-volatile storage.
