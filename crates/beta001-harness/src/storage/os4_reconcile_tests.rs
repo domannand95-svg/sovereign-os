@@ -220,3 +220,59 @@ fn a10_reopened_compaction_refused_before_snapshot() {
     assert_eq!(files(dir.path()), before);
     check(dir.path(), 2, &p, "Applied");
 }
+
+#[test]
+fn a9_compaction_and_reopen_do_not_forget_an_id() {
+    let (dir, e, p, _) = fixture();
+    e.commit_record(2, p.clone()).unwrap();
+    e.compact().unwrap();
+    drop(e);
+    let e = StorageEngine::open(dir.path(), POLICY).unwrap();
+    let b = accept(
+        &e,
+        "exe_003",
+        vec![StateMutation::put(b"k", b"later")],
+        POLICY,
+    );
+    e.compact().unwrap();
+    drop(e);
+    let e = StorageEngine::open(dir.path(), POLICY).unwrap();
+    let (again, _) = payload(&b, "exe_002", p.mutations);
+    let before = files(dir.path());
+    assert!(e.commit_record(4, again).is_err());
+    assert_eq!(files(dir.path()), before);
+}
+#[test]
+fn a9_snapshot_without_id_history_cannot_authorize_reuse() {
+    let (dir, e, p, a) = fixture();
+    e.commit_record(2, p.clone()).unwrap();
+    e.compact().unwrap();
+    drop(e);
+    // Simulate a legacy directory with only its snapshot and pruned log.
+    for path in fs::read_dir(dir.path()).unwrap() {
+        let path = path.unwrap().path();
+        if path.file_name().unwrap() != "commit.log" && path.extension().is_none_or(|s| s != "snap")
+        {
+            fs::remove_file(path).unwrap()
+        }
+    }
+    let before = files(dir.path());
+    if let Ok(e) = StorageEngine::open(dir.path(), POLICY) {
+        let (again, _) = payload(&a, "exe_002", p.mutations);
+        assert!(e.commit_record(3, again).is_err());
+    }
+    assert_eq!(files(dir.path()), before);
+}
+#[test]
+fn a10_already_open_handle_cannot_prune_pending_attempt() {
+    let (dir, e, p, _) = fixture();
+    let second = StorageEngine::open(dir.path(), POLICY).unwrap();
+    e.writer.lock().unwrap().inject("sync", u64::MAX);
+    assert!(matches!(
+        e.commit_record(2, p),
+        Err(EngineError::OutcomeUnknown { .. })
+    ));
+    let before = files(dir.path());
+    assert!(second.compact().is_err());
+    assert_eq!(files(dir.path()), before);
+}
