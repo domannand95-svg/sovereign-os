@@ -9,7 +9,7 @@ use sovereign_agent_runtime::capability::{
 };
 use sovereign_agent_runtime::execution::{derive_attempt_id, AttemptId, ExecutionAttempt};
 use sovereign_agent_runtime::identity::{derive_identity_id, AgentClass, Digest, PolicyId};
-use sovereign_agent_runtime::replay::{replay, RuntimeEvent};
+use sovereign_agent_runtime::replay::{replay, ReplayError, RuntimeEvent};
 use sovereign_audit::RecordId;
 
 const POLICY: &str = "policy_engine_v1";
@@ -115,7 +115,10 @@ fn log_with_two_grants_from_one_evaluation_is_refused() {
         admitted(&second, "2026-08-20T10:05:00Z"),
         executed(&second.grant_id, target, "2026-08-20T10:06:00Z"),
     ];
-    assert!(replay(&events, &EXECUTION_KEY).is_err());
+    assert_eq!(
+        replay(&events, &EXECUTION_KEY),
+        Err(ReplayError::DuplicateEvaluation)
+    );
 }
 
 #[test]
@@ -134,7 +137,10 @@ fn revoked_grant_cannot_be_replaced_from_the_same_evaluation() {
         },
         admitted(&second, "2026-08-20T10:05:00Z"),
     ];
-    assert!(replay(&events, &EXECUTION_KEY).is_err());
+    assert_eq!(
+        replay(&events, &EXECUTION_KEY),
+        Err(ReplayError::DuplicateEvaluation)
+    );
 }
 
 #[test]
@@ -178,12 +184,18 @@ fn duplicate_grant_and_duplicate_execution_are_still_refused() {
         admitted(&first, "2026-08-20T10:00:00Z"),
         admitted(&first, "2026-08-20T10:01:00Z"),
     ];
-    assert!(replay(&duplicate_grant, &EXECUTION_KEY).is_err());
+    assert_eq!(
+        replay(&duplicate_grant, &EXECUTION_KEY),
+        Err(ReplayError::DuplicateGrant)
+    );
 
     let duplicate_execution = [
         admitted(&first, "2026-08-20T10:00:00Z"),
         executed(&first.grant_id, target, "2026-08-20T10:01:00Z"),
         executed(&first.grant_id, target, "2026-08-20T10:02:00Z"),
     ];
-    assert!(replay(&duplicate_execution, &EXECUTION_KEY).is_err());
+    assert_eq!(
+        replay(&duplicate_execution, &EXECUTION_KEY),
+        Err(ReplayError::DuplicateExecution)
+    );
 }
