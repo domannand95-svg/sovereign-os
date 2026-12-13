@@ -162,6 +162,7 @@ fn run(case: &str, policy: SyncPolicy) {
             }
             // Check the public error and all write paths independently of recovery.
             let (valid, _) = payload(&b, "exe_003", vec![StateMutation::put(b"follow", b"valid")]);
+            let fenced_files = reconciliation::files(d.path());
             let mut blocked = Vec::new();
             for op in ["snapshot", "compact", "commit", "commit"] {
                 let result = match op {
@@ -171,7 +172,7 @@ fn run(case: &str, policy: SyncPolicy) {
                 };
                 let same = image(&e) == after
                     && e.latest_snapshot.lock().unwrap().is_none()
-                    && std::fs::read_dir(d.path()).unwrap().count() == 1;
+                    && reconciliation::files(d.path()) == fenced_files;
                 println!("FENCE {case} {op} result={result:?} unchanged={same}");
                 blocked.push(same && result.is_err_and(|x| x.to_string().contains("write fenced")));
             }
@@ -235,3 +236,6 @@ fn successful_writes_keep_acknowledgements_and_allow_maintenance() {
         assert_eq!(e.compact().unwrap().pruned_records_count, 2);
     }
 }
+
+#[path = "os4_reconcile_tests.rs"]
+mod reconciliation;
