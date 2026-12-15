@@ -675,6 +675,113 @@ mod tests {
         IdentityId::from_bytes([value; ID_LEN])
     }
 
+    fn disposition_payload() -> DispositionPayload {
+        DispositionPayload::new(
+            RecordId::from_bytes([1; ID_LEN]),
+            DispositionDecision::AcceptForReview,
+            identity(2),
+            identity(3),
+            vec![RecordId::from_bytes([4; ID_LEN])],
+            vec![RecordId::from_bytes([5; ID_LEN])],
+            "reason".to_owned(),
+            None,
+        )
+        .unwrap()
+    }
+
+    // Exhaustive by design: adding a record kind requires a typed fixture.
+    pub(super) fn valid_payload(kind: RecordKind) -> Vec<u8> {
+        match kind {
+            RecordKind::Objective => objective_payload().encode(),
+            RecordKind::Claim => claim_payload().encode(),
+            RecordKind::Source => source_payload().encode(),
+            RecordKind::Method => method_payload().encode(),
+            RecordKind::Uncertainty => uncertainty_payload().encode(),
+            RecordKind::FailedAttempt => failed_attempt_payload().encode(),
+            RecordKind::ReviewerFinding => reviewer_finding_payload().encode(),
+            RecordKind::Dispute => dispute_payload().encode(),
+            RecordKind::Disposition => disposition_payload().encode(),
+        }
+    }
+
+    // Exercise admission independently of the constructor. Keep a consistent
+    // envelope and ID even for deliberately invalid typed bytes.
+    pub(super) fn unchecked_record(kind: RecordKind, payload: Vec<u8>) -> EvidenceRecord {
+        let mut candidate = record(kind);
+        candidate.parent_ids.clear();
+        candidate.payload = payload;
+        candidate.id = derive_record_id(&candidate.encode());
+        candidate
+    }
+
+    pub(super) fn invalid_payloads(kind: RecordKind) -> Vec<Vec<u8>> {
+        let valid = valid_payload(kind);
+        let mut semantic = valid.clone();
+        match kind {
+            // Invalid tags with the envelope and all field lengths intact.
+            RecordKind::Source => semantic[4 + source_payload().locator().len()] = 0xff,
+            RecordKind::Objective => semantic[valid.len() - 9] = 0xff,
+            // The other seven schemas require a nonzero leading record ID.
+            RecordKind::Claim
+            | RecordKind::Method
+            | RecordKind::Uncertainty
+            | RecordKind::FailedAttempt
+            | RecordKind::ReviewerFinding
+            | RecordKind::Dispute
+            | RecordKind::Disposition => semantic[..ID_LEN].fill(0),
+        }
+        let mut trailing = valid.clone();
+        trailing.push(0);
+        vec![
+            semantic,
+            trailing,
+            valid[..valid.len() - 1].to_vec(),
+            vec![0x69, 0xc3, 0x14, 0x8f, 0xa7],
+        ]
+    }
+
+    pub(super) const KINDS: [RecordKind; 9] = [
+        RecordKind::Objective,
+        RecordKind::Claim,
+        RecordKind::Source,
+        RecordKind::Method,
+        RecordKind::Uncertainty,
+        RecordKind::FailedAttempt,
+        RecordKind::ReviewerFinding,
+        RecordKind::Dispute,
+        RecordKind::Disposition,
+    ];
+
+    #[test]
+    fn os10_constructor_and_wire_reject_invalid_typed_content() {
+        let mut failures = Vec::new();
+        for kind in KINDS {
+            for (case, bytes) in invalid_payloads(kind).into_iter().enumerate() {
+                let raw = unchecked_record(kind, bytes.clone());
+                let direct = EvidenceRecord::new(
+                    kind,
+                    raw.issuer_id,
+                    raw.subject_id,
+                    raw.policy_id,
+                    vec![],
+                    bytes,
+                );
+                let wire = EvidenceRecord::decode(&raw.encode());
+                for (path, result) in [("new", direct), ("decode", wire)] {
+                    // Match the error name so the test also builds on the pre-variant base.
+                    if result.err().map(|e| e.to_string()).as_deref() != Some("MalformedPayload") {
+                        failures.push((kind, case, path));
+                    }
+                }
+            }
+            println!("construction {kind:?}: semantic, trailing, truncated, nonempty bytes checked directly and on wire");
+        }
+        assert!(
+            failures.is_empty(),
+            "wrong constructor outcomes: {failures:?}"
+        );
+    }
+
     fn record(kind: RecordKind) -> EvidenceRecord {
         EvidenceRecord::new(
             kind,
@@ -682,7 +789,7 @@ mod tests {
             identity(2),
             identity(3),
             vec![RecordId::from_bytes([4; ID_LEN])],
-            b"canonical payload".to_vec(),
+            valid_payload(kind),
         )
         .unwrap()
     }
@@ -1050,17 +1157,7 @@ mod tests {
     }
     #[test]
     fn typed_disposition_record_round_trips_without_kind_confusion() {
-        let payload = DispositionPayload::new(
-            RecordId::from_bytes([1; ID_LEN]),
-            DispositionDecision::AcceptForReview,
-            identity(2),
-            identity(3),
-            vec![RecordId::from_bytes([4; ID_LEN])],
-            vec![RecordId::from_bytes([5; ID_LEN])],
-            "reason".to_owned(),
-            None,
-        )
-        .unwrap();
+        let payload = disposition_payload();
 
         let record = EvidenceRecord::new_disposition(
             identity(6),
@@ -1122,7 +1219,7 @@ mod tests {
                 identity(2),
                 identity(3),
                 parents,
-                vec![1],
+                claim_payload().encode(),
             )
             .unwrap()
         };
@@ -1142,7 +1239,7 @@ mod tests {
                 identity(2),
                 identity(3),
                 vec![parent, parent],
-                vec![1]
+                claim_payload().encode()
             )
             .unwrap_err(),
             EvidenceError::DuplicateParent
@@ -1158,7 +1255,7 @@ mod tests {
                 identity(2),
                 identity(3),
                 vec![],
-                vec![1]
+                claim_payload().encode()
             )
             .unwrap_err(),
             EvidenceError::ZeroIdentity
@@ -1174,7 +1271,7 @@ mod tests {
                 identity(2),
                 identity(3),
                 vec![RecordId::from_bytes([0; ID_LEN])],
-                vec![1]
+                claim_payload().encode()
             )
             .unwrap_err(),
             EvidenceError::ZeroParent
