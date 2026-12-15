@@ -237,7 +237,8 @@ fn r18_r19_r20_r21_r24_replay_meter() {
             let before = snapshot(&g);
             assert_eq!(
                 ingest(&mut g, &node(2, vec![]), EventType::RegistryMutation),
-                Err(Limit(Nodes))
+                // No inspection is affordable after exhausting the injected 13.
+                Err(Limit(if budget == 13 { RebuildWork } else { Nodes }))
             );
             assert_eq!(snapshot(&g), before);
         }
