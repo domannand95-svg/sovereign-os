@@ -164,6 +164,8 @@ impl RegistryGraph {
                 return Err(RegistryError::UnauthorizedGenesis);
             }
 
+            #[cfg(test)]
+            os7_tests::observe("genesis");
             if self.versioned_nodes.contains_key(&node_caid) {
                 return Err(RegistryError::GenesisAlreadyEstablished);
             }
@@ -253,6 +255,8 @@ impl RegistryGraph {
         work.charge(1)?; // proposed depth
         let mut depth = 0;
         for parent in parents {
+            #[cfg(test)]
+            os7_tests::observe("parent");
             work.charge(2)?; // link and parent lookup, including repeated parents
             if !versioned && !self.nodes.contains_key(parent) {
                 return Err(RegistryError::UnresolvedReference);
@@ -307,6 +311,8 @@ impl RegistryGraph {
             pending.insert(id, depth);
             if let Some(children) = self.dependents.get(&id) {
                 for next in children {
+                    #[cfg(test)]
+                    os7_tests::observe("propagate");
                     work.charge(3)?; // second edge pass, target inspection and depth proposal
                     let candidate = self.child_depth(depth)?;
                     let entry = pending.entry(*next).or_insert(candidate);
@@ -379,6 +385,8 @@ impl RegistryGraph {
         active.insert(start);
         while let Some((id, iter)) = stack.last_mut() {
             if let Some(&next) = iter.next() {
+                #[cfg(test)]
+                os7_tests::observe("walk");
                 work.charge(2)?; // inspect link and destination, even on a shared path
                 if Some(next) == target || active.contains(&next) {
                     return Err(RegistryError::GraphCycleDetected);

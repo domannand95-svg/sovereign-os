@@ -331,3 +331,150 @@ fn r03_r06_mixed_cycle_and_capacity() {
     refused(&mut g, node(4, vec![]), Limit(Nodes));
     assert_eq!(snapshot(&g), before);
 }
+
+// Count entries into the actual retrieval sites, independently of Work.
+thread_local! {
+    static ACCESSES: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+pub(super) fn observe(site: &'static str) {
+    ACCESSES.with(|events| events.borrow_mut().push(site));
+}
+fn observed<T>(op: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    ACCESSES.with(|events| events.borrow_mut().clear());
+    let result = op();
+    (result, ACCESSES.with(|events| events.take()))
+}
+
+#[test]
+fn r04_r08_repeated_lineage_access() {
+    let mut g = RegistryGraph::new(limits(2, 2, 1, 11, 12));
+    let a = add(&mut g, 0, vec![]);
+    let b = add(&mut g, 1, vec![a, a]);
+    for (budget, reads) in [(12, 2), (8, 1), (3, 0)] {
+        g.limits = limits(2, 2, 1, 11, budget);
+        let (result, events) = observed(|| g.resolve_lineage(&b));
+        println!("lineage budget={budget} accesses={events:?}");
+        assert_eq!(events, vec!["walk"; reads]);
+        assert_eq!(
+            result,
+            if budget == 12 {
+                Ok(vec![a, b])
+            } else {
+                Err(Limit(LineageWork))
+            }
+        );
+    }
+}
+
+#[test]
+fn r08_parent_access() {
+    let mut g = RegistryGraph::new(limits(2, 2, 1, 11, 20));
+    let a = add(&mut g, 0, vec![]);
+    for (budget, reads) in [(7, 2), (6, 1), (4, 0)] {
+        g.limits = limits(2, 2, 1, budget, 20);
+        let before = snapshot(&g);
+        let (result, events) = observed(|| g.insert_node(node(1, vec![a, a])));
+        println!("parent budget={budget} accesses={events:?}");
+        assert_eq!(result, Err(Limit(InsertionWork)));
+        assert_eq!(snapshot(&g), before);
+        assert_eq!(events, vec!["parent"; reads]);
+    }
+}
+
+#[test]
+fn r08_genesis_membership_access() {
+    let genesis = VersionedRegistryNode::new(
+        ObjectClass::RegistryGenesis,
+        vec![],
+        vec![0, 4, b't', b'e', b's', b't', 0, 2, 0],
+    )
+    .unwrap();
+    let cfg = RegistryBootstrapConfig::new(genesis.caid());
+    let mut g = RegistryGraph::new_v2_bootstrap(cfg, limits(1, 0, 0, 5, 4));
+    let (result, events) = observed(|| g.insert_versioned_node(genesis.clone()));
+    assert_eq!(result, Ok(()));
+    assert_eq!(events, ["genesis"]);
+    for budget in [2, 1, 0] {
+        g.limits = limits(1, 0, 0, budget, 4);
+        let before = snapshot(&g);
+        let (result, events) = observed(|| g.insert_versioned_node(genesis.clone()));
+        println!("genesis budget={budget} accesses={events:?} result={result:?}");
+        assert_eq!(snapshot(&g), before);
+        if budget == 2 {
+            assert_eq!(events, ["genesis"]);
+            assert_eq!(result, Err(RegistryError::GenesisAlreadyEstablished));
+        } else {
+            assert!(events.is_empty());
+            assert_eq!(result, Err(Limit(InsertionWork)));
+        }
+    }
+}
+
+fn mixed_fixture() -> (RegistryGraph, RegistryEdge, Caid) {
+    let mut g = RegistryGraph::new(limits(4, 4, 3, 100, 40));
+    let a = add(&mut g, 0, vec![]);
+    let b = add(&mut g, 1, vec![]);
+    let c = add(&mut g, 2, vec![b]);
+    let d = add(&mut g, 3, vec![b]);
+    g.insert_edge(edge(c, d)).unwrap();
+    (g, edge(a, b), d)
+}
+
+#[test]
+fn r08_typed_walk_and_propagation_access() {
+    let (mut g, e, _) = mixed_fixture();
+    for (budget, walk, propagation) in [(26, 3, 1), (25, 3, 0), (7, 0, 0)] {
+        g.limits = limits(4, 4, 3, budget, 40);
+        let before = snapshot(&g);
+        let (result, events) = observed(|| g.insert_edge(e));
+        println!("typed budget={budget} accesses={events:?}");
+        assert_eq!(result, Err(Limit(InsertionWork)));
+        assert_eq!(snapshot(&g), before);
+        assert_eq!(
+            events,
+            [vec!["walk"; walk], vec!["propagate"; propagation]].concat()
+        );
+    }
+}
+
+#[test]
+fn r22_mixed_independent_cost() {
+    // Independent fixture model. No production adjacency, work counters or DFS.
+    let provenance = [('b', 'c'), ('b', 'd')];
+    let semantic = [('c', 'd')];
+    let mut reachable = std::collections::BTreeSet::from(['b']);
+    let mut queue = std::collections::VecDeque::from(['b']);
+    let mut links = 0u64;
+    while let Some(parent) = queue.pop_front() {
+        for &(p, c) in provenance.iter().chain(&semantic) {
+            if p == parent {
+                links += 1;
+                if reachable.insert(c) {
+                    queue.push_back(c);
+                }
+            }
+        }
+    }
+    let nodes = reachable.len() as u64;
+    let admission = 1 + 2 + 1; // begin, endpoints, tuple lookup
+    let traversal = 1 + 2 * nodes + 2 * links + nodes; // start inspection, frames, link/target, output
+    let propagation = 2 + nodes + 3 * links; // parent and proposal, merge, links/targets/proposals
+    let publication = 2 + nodes; // edge, adjacency, depth entries
+    let expected = admission + traversal + propagation + publication;
+    println!("reference nodes={nodes} links={links} admission={admission} traversal={traversal} propagation={propagation} publication={publication} total={expected}");
+    for budget in [expected - 1, expected] {
+        let (mut g, e, d) = mixed_fixture();
+        g.limits = limits(4, 4, 3, budget, 40);
+        let before = snapshot(&g);
+        let result = g.insert_edge(e);
+        println!("mixed budget={budget} result={result:?}");
+        if budget < expected {
+            assert_eq!(result, Err(Limit(InsertionWork)));
+            assert_eq!(snapshot(&g), before);
+        } else {
+            assert_eq!(result, Ok(()));
+            assert!(g.contains_edge(&e));
+            assert_eq!(g.depths[&d], 3);
+        }
+    }
+}
