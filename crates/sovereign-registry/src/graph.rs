@@ -163,21 +163,11 @@ impl RegistryGraph {
             if node_caid != config.expected_genesis_caid {
                 return Err(RegistryError::UnauthorizedGenesis);
             }
-
-            #[cfg(test)]
-            os7_tests::observe("genesis");
-            if self.versioned_nodes.contains_key(&node_caid) {
-                return Err(RegistryError::GenesisAlreadyEstablished);
-            }
-
-            if self.has_admitted_nodes() {
-                return Err(RegistryError::GenesisNotPermittedInExistingGraph);
-            }
         } else if node.parents().is_empty() {
             return Err(RegistryError::MissingProvenance);
         }
 
-        self.admit(node_caid, node.parents(), true, false)?;
+        self.admit(node_caid, node.parents(), Some(node.class()), false)?;
         self.versioned_nodes.insert(node_caid, node);
 
         Ok(())
@@ -206,7 +196,7 @@ impl RegistryGraph {
     ) -> Result<(), RegistryError> {
         node.validate_identity()?;
         let id = node.caid();
-        self.admit(id, node.parents(), false, projection)?;
+        self.admit(id, node.parents(), None, projection)?;
         self.nodes.insert(id, node);
         Ok(())
     }
@@ -229,7 +219,7 @@ impl RegistryGraph {
         &mut self,
         id: Caid,
         parents: &[Caid],
-        versioned: bool,
+        versioned_class: Option<ObjectClass>,
         projection: bool,
     ) -> Result<(), RegistryError> {
         let mut work = self.insertion();
@@ -245,7 +235,19 @@ impl RegistryGraph {
             }
         }
         work.charge(2)?; // admission and identity lookup
-        if self.contains_admitted_node(&id) {
+                         // Genesis uses the same paid identity check, with its own duplicate
+                         // error. An empty bootstrap graph needs no second lookup.
+        if versioned_class == Some(ObjectClass::RegistryGenesis) {
+            #[cfg(test)]
+            os7_tests::observe("genesis");
+            if self.versioned_nodes.contains_key(&id) {
+                return Err(RegistryError::GenesisAlreadyEstablished);
+            }
+
+            if self.has_admitted_nodes() {
+                return Err(RegistryError::GenesisNotPermittedInExistingGraph);
+            }
+        } else if self.contains_admitted_node(&id) {
             return Err(RegistryError::DuplicateEntity);
         }
         if self.depths.len() >= self.limits.nodes {
@@ -254,11 +256,13 @@ impl RegistryGraph {
         let count = self.check_edges(parents.len())?;
         work.charge(1)?; // proposed depth
         let mut depth = 0;
-        for parent in parents {
+        // Only read slice lengths before reserving each reference and lookup.
+        for i in 0..parents.len() {
+            work.charge(2)?;
             #[cfg(test)]
             os7_tests::observe("parent");
-            work.charge(2)?; // link and parent lookup, including repeated parents
-            if !versioned && !self.nodes.contains_key(parent) {
+            let parent = &parents[i];
+            if versioned_class.is_none() && !self.nodes.contains_key(parent) {
                 return Err(RegistryError::UnresolvedReference);
             }
             let d = self
@@ -305,15 +309,17 @@ impl RegistryGraph {
         let mut pending = HashMap::new();
         work.charge(2)?; // parent depth lookup and proposal
         pending.insert(child, self.child_depth(self.depths[&parent])?);
-        for id in order.into_iter().rev() {
+        for i in (0..order.len()).rev() {
             work.charge(1)?;
+            let id = order[i];
             let depth = pending[&id].max(self.depths[&id]);
             pending.insert(id, depth);
             if let Some(children) = self.dependents.get(&id) {
-                for next in children {
+                for i in 0..children.len() {
+                    work.charge(3)?; // second edge pass, target inspection and depth proposal
                     #[cfg(test)]
                     os7_tests::observe("propagate");
-                    work.charge(3)?; // second edge pass, target inspection and depth proposal
+                    let next = &children[i];
                     let candidate = self.child_depth(depth)?;
                     let entry = pending.entry(*next).or_insert(candidate);
                     *entry = (*entry).max(candidate);
@@ -384,10 +390,11 @@ impl RegistryGraph {
         let mut stack = vec![(start, neighbors(&start)?.iter())];
         active.insert(start);
         while let Some((id, iter)) = stack.last_mut() {
-            if let Some(&next) = iter.next() {
+            if iter.len() != 0 {
+                work.charge(2)?; // reserve before advancing, including shared paths
                 #[cfg(test)]
                 os7_tests::observe("walk");
-                work.charge(2)?; // inspect link and destination, even on a shared path
+                let &next = iter.next().expect("nonempty slice iterator");
                 if Some(next) == target || active.contains(&next) {
                     return Err(RegistryError::GraphCycleDetected);
                 }
