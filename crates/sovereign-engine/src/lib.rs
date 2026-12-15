@@ -866,7 +866,7 @@ mod tests {
         let tail = Some(Lsn(2));
         let beyond = RegistryNode::new(RegistryNodeType::Actor, vec![3], vec![]).unwrap();
         for (data, expected) in [
-            (vec![], RegistryError::SchemaViolation),
+            (vec![1], RegistryError::SchemaViolation),
             (payload, RegistryError::DuplicateEntity),
             (
                 RegistryLedgerSync::serialize_node(&beyond),

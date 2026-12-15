@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    RegistryError::LimitExceeded as Limit, RegistryLedgerSync, RegistryLimitKind::*,
-    RegistryLimits, RegistryNodeType, RelationType,
+    RegistryError::LimitExceeded as Limit, RegistryLedgerSync, RegistryLimits, RegistryNodeType,
+    RelationType,
 };
 use sovereign_ledger::{EventRecord, EventType, Lsn};
 
@@ -276,4 +276,57 @@ fn r08_r10_typed_exact_work() {
         }
     }
     panic!("no successful insertion");
+}
+
+#[test]
+fn r22_independent_lineage_accounting_and_insertion_order() {
+    // Same stored parent order, different admission order. Reference counts
+    // come from a separate breadth-first enumeration of reachable links.
+    for swap in [false, true] {
+        let mut g = RegistryGraph::new(limits(8, 9, 4, 100, 100));
+        let a = add(&mut g, 0, vec![]);
+        let mut children = [a; 2];
+        for i in if swap { [1, 0] } else { [0, 1] } {
+            children[i] = add(&mut g, 1 + i as u32, vec![a]);
+        }
+        let [b, c] = children;
+        let x = add(&mut g, 3, vec![b, c]);
+        let y = add(&mut g, 4, vec![b, c]);
+        let end = add(&mut g, 5, vec![x, y, a]);
+        let mut q = std::collections::VecDeque::from([end]);
+        let mut seen = HashSet::new();
+        let mut edges = 0;
+        while let Some(id) = q.pop_front() {
+            if seen.insert(id) {
+                let parents = g.nodes[&id].parents();
+                edges += parents.len();
+                q.extend(parents.iter().copied());
+            }
+        }
+        let expected = (2 + 2 * edges + 3 * seen.len() - 1) as u64;
+        let (order, work) = g.lineage(&end).unwrap();
+        assert_eq!(order, vec![a, b, c, x, y, end]);
+        assert_eq!(expected, work);
+        println!(
+            "independent BFS swap={swap} distinct={} links={edges} lineage={work}",
+            seen.len()
+        );
+    }
+}
+#[test]
+fn r03_r06_mixed_cycle_and_capacity() {
+    let mut g = RegistryGraph::new(limits(3, 3, 2, 64, 64));
+    let a = add(&mut g, 1, vec![]);
+    let v = VersionedRegistryNode::new(ObjectClass::Workflow, vec![a], vec![2]).unwrap();
+    let b = v.caid();
+    g.insert_versioned_node(v).unwrap();
+    let c = add(&mut g, 3, vec![]);
+    g.insert_edge(edge(b, c)).unwrap();
+    let before = snapshot(&g);
+    assert_eq!(
+        g.insert_edge(edge(c, a)),
+        Err(RegistryError::GraphCycleDetected)
+    );
+    refused(&mut g, node(4, vec![]), Limit(Nodes));
+    assert_eq!(snapshot(&g), before);
 }
