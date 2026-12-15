@@ -308,6 +308,22 @@ impl EvidenceRecord {
         payload: Vec<u8>,
     ) -> Result<Self, EvidenceError> {
         validate_parts(issuer_id, subject_id, policy_id, &parent_ids, &payload)?;
+        // Validate the supplied bytes before deriving the ID. Never re-encode
+        // the typed payload or silently normalize a noncanonical input.
+        let valid = match kind {
+            RecordKind::Objective => ObjectivePayload::decode(&payload).is_ok(),
+            RecordKind::Claim => ClaimPayload::decode(&payload).is_ok(),
+            RecordKind::Source => SourcePayload::decode(&payload).is_ok(),
+            RecordKind::Method => MethodPayload::decode(&payload).is_ok(),
+            RecordKind::Uncertainty => UncertaintyPayload::decode(&payload).is_ok(),
+            RecordKind::FailedAttempt => FailedAttemptPayload::decode(&payload).is_ok(),
+            RecordKind::ReviewerFinding => ReviewerFindingPayload::decode(&payload).is_ok(),
+            RecordKind::Dispute => DisputePayload::decode(&payload).is_ok(),
+            RecordKind::Disposition => DispositionPayload::decode(&payload).is_ok(),
+        };
+        if !valid {
+            return Err(EvidenceError::MalformedPayload);
+        }
         let encoded = encode_parts(
             kind,
             issuer_id,
@@ -549,6 +565,8 @@ pub enum EvidenceError {
     PayloadTooLarge,
     TruncatedEncoding,
     TrailingBytes,
+    /// The payload failed canonical decoding for the declared record kind.
+    MalformedPayload,
 }
 
 impl fmt::Display for EvidenceError {

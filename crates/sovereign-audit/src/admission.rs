@@ -482,10 +482,25 @@ pub fn evaluate_admission<A: EvidenceAdmissionAuthority>(
         }
         RecordKind::Dispute => evaluate_dispute(candidate, authority, state_ref)?,
         RecordKind::Disposition => evaluate_disposition(candidate, authority, state_ref)?,
-        RecordKind::Objective | RecordKind::Source => {}
+        RecordKind::Objective => evaluate_objective(candidate)?,
+        RecordKind::Source => evaluate_source(candidate)?,
     }
 
     Ok(EvidenceAdmissionResult::Admissible)
+}
+
+fn evaluate_objective(candidate: &EvidenceRecord) -> Result<(), EvidenceAdmissionError> {
+    candidate
+        .decode_objective_payload()
+        .map_err(map_payload_error)?;
+    Ok(())
+}
+
+fn evaluate_source(candidate: &EvidenceRecord) -> Result<(), EvidenceAdmissionError> {
+    candidate
+        .decode_source_payload()
+        .map_err(map_payload_error)?;
+    Ok(())
 }
 
 fn evaluate_claim<A: EvidenceAdmissionAuthority>(
