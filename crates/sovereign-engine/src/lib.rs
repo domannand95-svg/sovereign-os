@@ -835,4 +835,75 @@ mod tests {
             assert_eq!(validation.filename_mismatch, 2_053);
         }
     }
+
+    #[test]
+    fn os7_r11_r12_r18_r20_r21_r24_live_and_restart() {
+        use sovereign_registry::{RegistryLimitKind::*, RegistryLimits};
+        let cfg = config("os7_live_replay");
+        let limits = RegistryLimits::new(2, 1, 1, 8, 9).unwrap();
+        let policy = EventTypeAllowlist::new(&[
+            EventType::RegistryMutation,
+            EventType::KernelDirective,
+            EventType::CapabilityPromotion,
+        ]);
+        let root = RegistryNode::new(RegistryNodeType::Actor, vec![1], vec![]).unwrap();
+        let child =
+            RegistryNode::new(RegistryNodeType::Capability, vec![2], vec![root.caid()]).unwrap();
+        let mut live = SovereignEngine::boot(&cfg, LsnMapper, limits).unwrap();
+        let payload = RegistryLedgerSync::serialize_node(&root);
+        live.submit_directive(&policy, &LsnMapper, EventType::RegistryMutation, &payload)
+            .unwrap();
+        live.submit_directive(&policy, &LsnMapper, EventType::KernelDirective, b"noop")
+            .unwrap();
+        live.submit_directive(
+            &policy,
+            &LsnMapper,
+            EventType::CapabilityPromotion,
+            &RegistryLedgerSync::serialize_node(&child),
+        )
+        .unwrap();
+        let state = sovereign_ledger::compute_state_root(live.state());
+        let tail = Some(Lsn(2));
+        let beyond = RegistryNode::new(RegistryNodeType::Actor, vec![3], vec![]).unwrap();
+        for (data, expected) in [
+            (vec![], RegistryError::SchemaViolation),
+            (payload, RegistryError::DuplicateEntity),
+            (
+                RegistryLedgerSync::serialize_node(&beyond),
+                RegistryError::LimitExceeded(Nodes),
+            ),
+        ] {
+            assert!(
+                matches!(live.submit_directive(&policy,&LsnMapper,EventType::RegistryMutation,&data),Err(DirectiveError::Registry(e)) if e==expected)
+            );
+            assert_eq!(live.final_lsn(), tail);
+            assert_eq!(state, sovereign_ledger::compute_state_root(live.state()));
+            assert!(!live.registry().contains(&beyond.caid()));
+        }
+        let lineage = live.registry().resolve_lineage(&child.caid()).unwrap();
+        assert_eq!(lineage, vec![root.caid(), child.caid()]);
+        drop(live);
+        let replay = SovereignEngine::boot(&cfg, LsnMapper, limits).unwrap();
+        assert_eq!(replay.final_lsn(), tail);
+        assert_eq!(state, sovereign_ledger::compute_state_root(replay.state()));
+        assert_eq!(
+            lineage,
+            replay.registry().resolve_lineage(&child.caid()).unwrap()
+        );
+        println!("live/restart LSN 2 nodes 2 edges 1 depth 1 equal state and lineage");
+        drop(replay);
+        let reduced = RegistryLimits::new(2, 1, 1, 7, 9).unwrap();
+        assert!(matches!(
+            SovereignEngine::boot(&cfg, LsnMapper, reduced),
+            Err(EngineBootError::Registry(RegistryError::LimitExceeded(
+                InsertionWork
+            )))
+        ));
+        assert_eq!(
+            SovereignEngine::boot(&cfg, LsnMapper, limits)
+                .unwrap()
+                .final_lsn(),
+            tail
+        );
+    }
 }

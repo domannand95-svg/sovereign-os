@@ -960,3 +960,7 @@ mod v2_cross_version_graph_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "os7_tests.rs"]
+mod os7_tests;
