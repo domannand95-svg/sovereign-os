@@ -15,24 +15,112 @@ impl RegistryBootstrapConfig {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+/// Explicit caller policy. Root depth is zero. Work units are logical, not bytes.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct RegistryLimits {
+    nodes: usize,
+    edges: usize,
+    depth: usize,
+    insert: u64,
+    lineage: u64,
+    rebuild: u64,
+}
+
+/// The configured reconstruction allowance cannot be represented.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct RegistryLimitsError;
+
+impl std::fmt::Display for RegistryLimitsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("registry rebuild allowance overflow")
+    }
+}
+impl std::error::Error for RegistryLimitsError {}
+
+impl RegistryLimits {
+    /// All limits are inclusive. Zero gives no allowance for that resource.
+    pub fn new(
+        max_nodes: usize,
+        max_edges: usize,
+        max_depth: usize,
+        max_insert_work: u64,
+        max_lineage_work: u64,
+    ) -> Result<Self, RegistryLimitsError> {
+        let rebuild = u64::try_from(max_nodes)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .and_then(|n| n.checked_mul(max_insert_work))
+            .ok_or(RegistryLimitsError)?;
+        Ok(Self {
+            nodes: max_nodes,
+            edges: max_edges,
+            depth: max_depth,
+            insert: max_insert_work,
+            lineage: max_lineage_work,
+            rebuild,
+        })
+    }
+}
+
+use crate::{RegistryError::LimitExceeded, RegistryLimitKind, RegistryLimitKind::*};
+
+struct Work {
+    used: u64,
+    limit: u64,
+    kind: RegistryLimitKind,
+}
+impl Work {
+    fn charge(&mut self, units: u64) -> Result<(), RegistryError> {
+        self.used = self
+            .used
+            .checked_add(units)
+            .filter(|n| *n <= self.limit)
+            .ok_or(LimitExceeded(self.kind))?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct RegistryGraph {
     nodes: HashMap<Caid, RegistryNode>,
     versioned_nodes: HashMap<Caid, VersionedRegistryNode>,
+    // Both provenance and typed relationships, in admission order.
     dependents: HashMap<Caid, Vec<Caid>>,
     edges: HashSet<RegistryEdge>,
     bootstrap_config: Option<RegistryBootstrapConfig>,
+    depths: HashMap<Caid, usize>,
+    relationships: usize,
+    limits: RegistryLimits,
+    // Derived only from admitted projection nodes. No debit for attempts or queries.
+    projection_work: u64,
 }
 
 impl RegistryGraph {
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(limits: RegistryLimits) -> Self {
+        Self {
+            nodes: HashMap::new(),
+            versioned_nodes: HashMap::new(),
+            dependents: HashMap::new(),
+            edges: HashSet::new(),
+            bootstrap_config: None,
+            depths: HashMap::new(),
+            relationships: 0,
+            limits,
+            projection_work: 0,
+        }
     }
-
-    pub fn new_v2_bootstrap(config: RegistryBootstrapConfig) -> Self {
+    pub fn new_v2_bootstrap(config: RegistryBootstrapConfig, limits: RegistryLimits) -> Self {
         Self {
             bootstrap_config: Some(config),
-            ..Self::default()
+            ..Self::new(limits)
+        }
+    }
+
+    fn insertion(&self) -> Work {
+        Work {
+            used: 0,
+            limit: self.limits.insert,
+            kind: InsertionWork,
         }
     }
 
@@ -87,22 +175,7 @@ impl RegistryGraph {
             return Err(RegistryError::MissingProvenance);
         }
 
-        if self.nodes.contains_key(&node_caid) || self.versioned_nodes.contains_key(&node_caid) {
-            return Err(RegistryError::DuplicateEntity);
-        }
-
-        for parent in node.parents() {
-            if !self.contains_admitted_node(parent) {
-                return Err(RegistryError::UnresolvedReference);
-            }
-        }
-
-        self.assert_acyclic_insertion(&node_caid, node.parents())?;
-
-        for parent in node.parents() {
-            self.dependents.entry(*parent).or_default().push(node_caid);
-        }
-
+        self.admit(node_caid, node.parents(), true, false)?;
         self.versioned_nodes.insert(node_caid, node);
 
         Ok(())
@@ -121,55 +194,134 @@ impl RegistryGraph {
     }
 
     pub fn insert_node(&mut self, node: RegistryNode) -> Result<(), RegistryError> {
+        self.insert_legacy(node, false)
+    }
+
+    pub(crate) fn insert_legacy(
+        &mut self,
+        node: RegistryNode,
+        projection: bool,
+    ) -> Result<(), RegistryError> {
         node.validate_identity()?;
+        let id = node.caid();
+        self.admit(id, node.parents(), false, projection)?;
+        self.nodes.insert(id, node);
+        Ok(())
+    }
 
-        let node_caid = node.caid();
+    fn check_edges(&self, extra: usize) -> Result<usize, RegistryError> {
+        self.relationships
+            .checked_add(extra)
+            .filter(|x| *x <= self.limits.edges)
+            .ok_or(LimitExceeded(Edges))
+    }
+    fn child_depth(&self, d: usize) -> Result<usize, RegistryError> {
+        d.checked_add(1)
+            .filter(|x| *x <= self.limits.depth)
+            .ok_or(LimitExceeded(Depth))
+    }
 
-        if self.contains_admitted_node(&node_caid) {
-            return Err(RegistryError::DuplicateEntity);
-        }
-
-        for parent in node.parents() {
-            if !self.nodes.contains_key(parent) {
-                return Err(RegistryError::UnresolvedReference);
+    // A new CAID has no outgoing links: all existing endpoints were resolved
+    // at admission. Appending it as a leaf therefore cannot introduce a cycle.
+    fn admit(
+        &mut self,
+        id: Caid,
+        parents: &[Caid],
+        versioned: bool,
+        projection: bool,
+    ) -> Result<(), RegistryError> {
+        let mut work = self.insertion();
+        if projection {
+            let remaining = self
+                .limits
+                .rebuild
+                .checked_sub(self.projection_work)
+                .ok_or(LimitExceeded(RebuildWork))?;
+            if remaining < work.limit {
+                work.limit = remaining;
+                work.kind = RebuildWork;
             }
         }
-
-        self.assert_acyclic_insertion(&node_caid, node.parents())?;
-
-        for parent in node.parents() {
-            self.dependents.entry(*parent).or_default().push(node_caid);
+        work.charge(2)?; // admission and identity lookup
+        if self.contains_admitted_node(&id) {
+            return Err(RegistryError::DuplicateEntity);
         }
-
-        self.nodes.insert(node_caid, node);
+        if self.depths.len() >= self.limits.nodes {
+            return Err(LimitExceeded(Nodes));
+        }
+        let count = self.check_edges(parents.len())?;
+        work.charge(1)?; // proposed depth
+        let mut depth = 0;
+        for parent in parents {
+            work.charge(2)?; // link and parent lookup, including repeated parents
+            if !versioned && !self.nodes.contains_key(parent) {
+                return Err(RegistryError::UnresolvedReference);
+            }
+            let d = self
+                .depths
+                .get(parent)
+                .ok_or(RegistryError::UnresolvedReference)?;
+            depth = depth.max(self.child_depth(*d)?);
+        }
+        // Reserve all index work before changing even one entry.
+        work.charge(2)?;
+        work.charge(u64::try_from(parents.len()).map_err(|_| LimitExceeded(work.kind))?)?;
+        if projection {
+            self.projection_work = self
+                .projection_work
+                .checked_add(work.used)
+                .ok_or(LimitExceeded(RebuildWork))?;
+        }
+        for parent in parents {
+            self.dependents.entry(*parent).or_default().push(id);
+        }
+        self.depths.insert(id, depth);
+        self.relationships = count;
         Ok(())
     }
 
     pub fn insert_edge(&mut self, edge: RegistryEdge) -> Result<(), RegistryError> {
-        let parent = edge.parent();
-        let child = edge.child();
-
-        // 1. Both endpoints must already exist in the admitted graph.
+        let (parent, child) = (edge.parent(), edge.child());
+        let mut work = self.insertion();
+        work.charge(3)?; // start and both endpoints
         if !self.contains_admitted_node(&parent) || !self.contains_admitted_node(&child) {
             return Err(RegistryError::UnresolvedReference);
         }
-
-        // 2. Exact duplicate insertion is an idempotent no-op.
-        //
-        // This deliberately occurs before cycle analysis because an already
-        // admitted semantic tuple does not represent a new graph transition.
+        work.charge(1)?;
         if self.edges.contains(&edge) {
             return Ok(());
         }
-
-        // 3. A new semantic edge must preserve the single unified DAG formed
-        // by legacy provenance relationships plus typed semantic edges.
-        self.assert_acyclic_edge_insertion(&edge)?;
-
-        // 4. Different relation types between the same endpoints remain
-        // distinct RegistryEdge values and may coexist.
+        if parent == child {
+            return Err(RegistryError::GraphCycleDetected);
+        }
+        let count = self.check_edges(1)?;
+        // Reject child -> ... -> parent. Reverse postorder then visits every
+        // predecessor in the affected subgraph before its dependents.
+        let order = self.walk(child, Some(parent), &mut work)?;
+        let mut pending = HashMap::new();
+        work.charge(2)?; // parent depth lookup and proposal
+        pending.insert(child, self.child_depth(self.depths[&parent])?);
+        for id in order.into_iter().rev() {
+            work.charge(1)?;
+            let depth = pending[&id].max(self.depths[&id]);
+            pending.insert(id, depth);
+            if let Some(children) = self.dependents.get(&id) {
+                for next in children {
+                    work.charge(3)?; // second edge pass, target inspection and depth proposal
+                    let candidate = self.child_depth(depth)?;
+                    let entry = pending.entry(*next).or_insert(candidate);
+                    *entry = (*entry).max(candidate);
+                }
+            }
+        }
+        work.charge(2)?; // typed tuple and adjacency entry
+        work.charge(u64::try_from(pending.len()).map_err(|_| LimitExceeded(InsertionWork))?)?;
+        for (id, depth) in pending {
+            self.depths.insert(id, depth);
+        }
+        self.dependents.entry(parent).or_default().push(child);
         self.edges.insert(edge);
-
+        self.relationships = count;
         Ok(())
     }
 
@@ -201,168 +353,62 @@ impl RegistryGraph {
         edges
     }
 
-    fn assert_acyclic_insertion(
+    // None follows stored legacy parents. Some(target) follows all outgoing
+    // relationships and refuses a path back to the proposed edge's parent.
+    fn walk(
         &self,
-        target: &Caid,
-        parents: &[Caid],
-    ) -> Result<(), RegistryError> {
-        let mut visited = HashSet::new();
-        let mut stack = HashSet::new();
-
-        stack.insert(*target);
-
-        for parent in parents {
-            self.dfs_cycle_walk(parent, &mut visited, &mut stack)?;
-        }
-
-        Ok(())
-    }
-
-    fn assert_acyclic_edge_insertion(&self, edge: &RegistryEdge) -> Result<(), RegistryError> {
-        let parent = edge.parent();
-        let child = edge.child();
-
-        // A -> A is a directed cycle of length one.
-        if parent == child {
-            return Err(RegistryError::GraphCycleDetected);
-        }
-
-        // Adding parent -> child creates a cycle exactly when the existing
-        // combined graph already contains a path child -> ... -> parent.
-        let mut visited = HashSet::new();
-
-        if self.combined_path_exists(&child, &parent, &mut visited) {
-            return Err(RegistryError::GraphCycleDetected);
-        }
-
-        Ok(())
-    }
-
-    fn combined_path_exists(
-        &self,
-        current: &Caid,
-        target: &Caid,
-        visited: &mut HashSet<Caid>,
-    ) -> bool {
-        if current == target {
-            return true;
-        }
-
-        if !visited.insert(*current) {
-            return false;
-        }
-
-        // Legacy provenance direction:
-        //
-        // parent -> dependent child
-        if let Some(children) = self.dependents.get(current) {
-            for child in children {
-                if self.combined_path_exists(child, target, visited) {
-                    return true;
-                }
+        start: Caid,
+        target: Option<Caid>,
+        work: &mut Work,
+    ) -> Result<Vec<Caid>, RegistryError> {
+        let neighbors = |id: &Caid| -> Result<&[Caid], RegistryError> {
+            if target.is_some() {
+                Ok(self.dependents.get(id).map(Vec::as_slice).unwrap_or(&[]))
+            } else {
+                self.nodes
+                    .get(id)
+                    .map(RegistryNode::parents)
+                    .ok_or(RegistryError::UnresolvedReference)
             }
-        }
-
-        // Typed semantic-edge direction:
-        //
-        // edge.parent -> edge.child
-        for edge in &self.edges {
-            if edge.parent() == *current {
-                let child = edge.child();
-
-                if self.combined_path_exists(&child, target, visited) {
-                    return true;
-                }
-            }
-        }
-
-        false
-    }
-
-    fn dfs_cycle_walk(
-        &self,
-        current: &Caid,
-        visited: &mut HashSet<Caid>,
-        stack: &mut HashSet<Caid>,
-    ) -> Result<(), RegistryError> {
-        if stack.contains(current) {
-            return Err(RegistryError::GraphCycleDetected);
-        }
-
-        if visited.contains(current) {
-            return Ok(());
-        }
-
-        stack.insert(*current);
-
-        // Legacy structural relationships.
-        if let Some(children) = self.dependents.get(current) {
-            for child in children {
-                self.dfs_cycle_walk(child, visited, stack)?;
-            }
-        }
-
-        // Typed semantic relationships participate in the same DAG invariant.
-        for edge in &self.edges {
-            if edge.parent() == *current {
-                let child = edge.child();
-                self.dfs_cycle_walk(&child, visited, stack)?;
-            }
-        }
-
-        stack.remove(current);
-        visited.insert(*current);
-
-        Ok(())
-    }
-
-    pub fn resolve_lineage(&self, target: &Caid) -> Result<Vec<Caid>, RegistryError> {
-        if !self.nodes.contains_key(target) {
-            return Err(RegistryError::UnresolvedReference);
-        }
-
+        };
+        let mut active = HashSet::new();
+        let mut done = HashSet::new();
         let mut order = Vec::new();
-        let mut visited = HashSet::new();
-        let mut stack = HashSet::new();
-
-        self.topological_sort_walk(target, &mut visited, &mut stack, &mut order)?;
-
+        work.charge(2)?; // inspect and push root
+        let mut stack = vec![(start, neighbors(&start)?.iter())];
+        active.insert(start);
+        while let Some((id, iter)) = stack.last_mut() {
+            if let Some(&next) = iter.next() {
+                work.charge(2)?; // inspect link and destination, even on a shared path
+                if Some(next) == target || active.contains(&next) {
+                    return Err(RegistryError::GraphCycleDetected);
+                }
+                if !done.contains(&next) {
+                    work.charge(1)?;
+                    active.insert(next);
+                    stack.push((next, neighbors(&next)?.iter()));
+                }
+            } else {
+                work.charge(2)?; // finish frame and emit postorder entry
+                active.remove(id);
+                done.insert(*id);
+                order.push(*id);
+                stack.pop();
+            }
+        }
         Ok(order)
     }
-
-    fn topological_sort_walk(
-        &self,
-        current: &Caid,
-        visited: &mut HashSet<Caid>,
-        stack: &mut HashSet<Caid>,
-        order: &mut Vec<Caid>,
-    ) -> Result<(), RegistryError> {
-        if stack.contains(current) {
-            return Err(RegistryError::GraphCycleDetected);
-        }
-
-        if visited.contains(current) {
-            return Ok(());
-        }
-
-        stack.insert(*current);
-
-        let node = self
-            .nodes
-            .get(current)
-            .ok_or(RegistryError::UnresolvedReference)?;
-
-        // Legacy lineage remains defined exclusively by RegistryNode::parents().
-        // Typed semantic edges do not alter this public compatibility surface.
-        for parent in node.parents() {
-            self.topological_sort_walk(parent, visited, stack, order)?;
-        }
-
-        stack.remove(current);
-        visited.insert(*current);
-        order.push(*current);
-
-        Ok(())
+    fn lineage(&self, target: &Caid) -> Result<(Vec<Caid>, u64), RegistryError> {
+        let mut work = Work {
+            used: 0,
+            limit: self.limits.lineage,
+            kind: LineageWork,
+        };
+        let order = self.walk(*target, None, &mut work)?;
+        Ok((order, work.used))
+    }
+    pub fn resolve_lineage(&self, target: &Caid) -> Result<Vec<Caid>, RegistryError> {
+        self.lineage(target).map(|(order, _)| order)
     }
 
     pub fn len(&self) -> usize {
@@ -409,7 +455,7 @@ mod tests {
 
     #[test]
     fn empty_graph_state() {
-        let graph = RegistryGraph::new();
+        let graph = RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         assert_eq!(graph.len(), 0);
         assert!(graph.is_empty());
@@ -417,7 +463,8 @@ mod tests {
 
     #[test]
     fn valid_topological_node_insertion() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let root = node(RegistryNodeType::Actor, b"genesis_identity", vec![]);
         let root_caid = root.caid();
@@ -438,7 +485,8 @@ mod tests {
 
     #[test]
     fn duplicate_insertion_fails() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let manifest = node(RegistryNodeType::DataManifest, b"static_payload", vec![]);
 
@@ -452,7 +500,8 @@ mod tests {
 
     #[test]
     fn unresolved_reference_protection() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
         let phantom = Caid([0xFF; 32]);
 
         let orphan = node(RegistryNodeType::Capability, b"orphan_gate", vec![phantom]);
@@ -465,7 +514,8 @@ mod tests {
 
     #[test]
     fn lineage_resolution_ordering() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let n0 = node(RegistryNodeType::Actor, b"layer_0", vec![]);
         let c0 = n0.caid();
@@ -488,7 +538,8 @@ mod tests {
 
     #[test]
     fn test_edge_insertion_requires_existing_endpoints() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let parent = insert_test_node(&mut graph, 1);
         let unknown = Caid([99; 32]);
@@ -512,7 +563,8 @@ mod tests {
 
     #[test]
     fn test_edge_insertion_success_and_query() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let parent = insert_test_node(&mut graph, 1);
         let child = insert_test_node(&mut graph, 2);
@@ -536,7 +588,8 @@ mod tests {
 
     #[test]
     fn test_edge_insertion_idempotence() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let parent = insert_test_node(&mut graph, 1);
         let child = insert_test_node(&mut graph, 2);
@@ -558,7 +611,8 @@ mod tests {
 
     #[test]
     fn test_edge_relation_multiplicity() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let parent = insert_test_node(&mut graph, 1);
         let child = insert_test_node(&mut graph, 2);
@@ -579,7 +633,8 @@ mod tests {
 
     #[test]
     fn test_typed_edge_cycle_rejection() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let a = insert_test_node(&mut graph, 1);
         let b = insert_test_node(&mut graph, 2);
@@ -598,7 +653,8 @@ mod tests {
 
     #[test]
     fn test_typed_edge_self_cycle_rejection() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let node_caid = insert_test_node(&mut graph, 1);
 
@@ -612,7 +668,8 @@ mod tests {
 
     #[test]
     fn test_typed_edge_rejects_cycle_through_legacy_lineage() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let parent = insert_test_node(&mut graph, 1);
 
@@ -635,7 +692,8 @@ mod tests {
 
     #[test]
     fn test_outgoing_edge_query_determinism() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let parent = insert_test_node(&mut graph, 1);
 
@@ -664,7 +722,8 @@ mod tests {
 
     #[test]
     fn test_incoming_edge_query_determinism() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let parent1 = insert_test_node(&mut graph, 1);
         let parent2 = insert_test_node(&mut graph, 2);
@@ -693,7 +752,8 @@ mod tests {
 
     #[test]
     fn test_semantic_edges_do_not_modify_legacy_lineage() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let legacy_parent = insert_test_node(&mut graph, 1);
 
@@ -741,7 +801,8 @@ mod v2_node_admission_tests {
 
     #[test]
     fn v2_node_can_be_admitted_and_retrieved() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let legacy_parent = insert_legacy_node(&mut graph, 0x10);
         let node = versioned_node(ObjectClass::Workflow, 0x11, vec![legacy_parent]);
@@ -755,7 +816,8 @@ mod v2_node_admission_tests {
 
     #[test]
     fn v2_node_rejects_unresolved_provenance_parent() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let unknown_parent = Caid([0xAA; 32]);
 
@@ -769,7 +831,8 @@ mod v2_node_admission_tests {
 
     #[test]
     fn v2_node_accepts_admitted_legacy_parent() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let legacy_parent = insert_legacy_node(&mut graph, 0x31);
 
@@ -785,7 +848,8 @@ mod v2_node_admission_tests {
 
     #[test]
     fn v2_node_accepts_admitted_v2_parent() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let legacy_parent = insert_legacy_node(&mut graph, 0x40);
         let parent = versioned_node(ObjectClass::Dataset, 0x41, vec![legacy_parent]);
@@ -806,7 +870,8 @@ mod v2_node_admission_tests {
 
     #[test]
     fn duplicate_v2_node_admission_fails_closed() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let legacy_parent = insert_legacy_node(&mut graph, 0x50);
         let node = versioned_node(ObjectClass::Policy, 0x51, vec![legacy_parent]);
@@ -821,7 +886,8 @@ mod v2_node_admission_tests {
 
     #[test]
     fn v2_node_does_not_masquerade_as_legacy_registry_node() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let legacy_parent = insert_legacy_node(&mut graph, 0x60);
         let node = versioned_node(ObjectClass::Event, 0x61, vec![legacy_parent]);
@@ -864,7 +930,8 @@ mod v2_cross_version_graph_tests {
 
     #[test]
     fn semantic_edge_accepts_v2_to_v2_endpoints() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let provenance_anchor = insert_legacy_node(&mut graph, 0x70);
 
@@ -891,7 +958,8 @@ mod v2_cross_version_graph_tests {
 
     #[test]
     fn semantic_edge_accepts_legacy_to_v2_endpoints() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let provenance_anchor = insert_legacy_node(&mut graph, 0x80);
         let parent = insert_legacy_node(&mut graph, 0x81);
@@ -912,7 +980,8 @@ mod v2_cross_version_graph_tests {
 
     #[test]
     fn semantic_edge_accepts_v2_to_legacy_endpoints() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let provenance_anchor = insert_legacy_node(&mut graph, 0x90);
         let parent = insert_v2_node(
@@ -933,7 +1002,8 @@ mod v2_cross_version_graph_tests {
 
     #[test]
     fn semantic_edge_rejects_cycle_through_v2_provenance() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let provenance_anchor = insert_legacy_node(&mut graph, 0xA0);
         let parent = insert_v2_node(

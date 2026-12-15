@@ -16,7 +16,7 @@ use sovereign_ledger::{
     LedgerError, Lsn, ReplayIterator, RestorationError, RestorationOutcome,
 };
 use sovereign_policy::{DirectivePolicy, DirectiveRequest, PolicyDecision, PolicyDenial};
-use sovereign_registry::{RegistryError, RegistryGraph, RegistryLedgerSync};
+use sovereign_registry::{RegistryError, RegistryGraph, RegistryLedgerSync, RegistryLimits};
 
 /// A successfully booted single-node engine.
 pub struct SovereignEngine {
@@ -29,14 +29,18 @@ pub struct SovereignEngine {
 
 impl SovereignEngine {
     /// Restores authoritative state and rebuilds all derived runtime projections.
-    pub fn boot<M>(config: &LedgerConfig, mapper: M) -> Result<Self, EngineBootError<M::Error>>
+    pub fn boot<M>(
+        config: &LedgerConfig,
+        mapper: M,
+        limits: RegistryLimits,
+    ) -> Result<Self, EngineBootError<M::Error>>
     where
         M: LedgerEventMapper,
     {
         let restoration = initialize_from_snapshot_or_replay(config, mapper)
             .map_err(EngineBootError::Restoration)?;
         let (registry, projected_final_lsn) =
-            rebuild_registry::<M::Error>(config, restoration.final_lsn)?;
+            rebuild_registry::<M::Error>(config, restoration.final_lsn, limits)?;
 
         if projected_final_lsn != restoration.final_lsn {
             return Err(EngineBootError::ProjectionTailMismatch {
@@ -231,8 +235,9 @@ impl<MapperError> Error for EngineBootError<MapperError> where MapperError: Erro
 fn rebuild_registry<MapperError>(
     config: &LedgerConfig,
     expected_final_lsn: Option<Lsn>,
+    limits: RegistryLimits,
 ) -> Result<(RegistryGraph, Option<Lsn>), EngineBootError<MapperError>> {
-    let mut graph = RegistryGraph::new();
+    let mut graph = RegistryGraph::new(limits);
     if expected_final_lsn.is_none() {
         return Ok((graph, None));
     }
@@ -456,7 +461,12 @@ mod tests {
     #[test]
     fn empty_storage_boots_empty_engine() {
         let config = config("empty");
-        let engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
 
         assert_eq!(engine.final_lsn(), None);
         assert!(engine.registry().is_empty());
@@ -485,7 +495,12 @@ mod tests {
         );
         append.flush().unwrap();
 
-        let engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
 
         assert_eq!(engine.final_lsn(), Some(Lsn(0)));
         assert!(engine.registry().contains(&caid));
@@ -504,7 +519,11 @@ mod tests {
             .unwrap();
         append.flush().unwrap();
 
-        let error = match SovereignEngine::boot(&config, LsnMapper) {
+        let error = match SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        ) {
             Err(error) => error,
             Ok(_) => panic!("malformed registry projection unexpectedly booted"),
         };
@@ -527,7 +546,12 @@ mod tests {
         let caid = node.caid();
         let payload = RegistryLedgerSync::serialize_node(&node);
         let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
 
         let receipt = engine
             .submit_directive(&policy, &LsnMapper, EventType::RegistryMutation, &payload)
@@ -538,7 +562,12 @@ mod tests {
         let live_root = sovereign_ledger::compute_state_root(engine.state());
 
         drop(engine);
-        let restarted = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let restarted = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         assert_eq!(restarted.final_lsn(), Some(Lsn(0)));
         assert!(restarted.registry().contains(&caid));
         assert_eq!(
@@ -559,7 +588,12 @@ mod tests {
         .unwrap();
         let payload = RegistryLedgerSync::serialize_node(&node);
         let policy = EventTypeAllowlist::denies_all();
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
 
         let error = engine
@@ -582,7 +616,12 @@ mod tests {
     fn malformed_registry_directive_fails_preflight_without_persistence() {
         let config = config("directive_malformed");
         let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
 
         let error = engine
@@ -620,7 +659,12 @@ mod tests {
         .unwrap();
         let payload = RegistryLedgerSync::serialize_node(&node);
         let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
 
         let error = engine
@@ -651,7 +695,12 @@ mod tests {
     fn oversized_state_write_fails_before_persistence() {
         let config = config("directive_oversized_state");
         let policy = EventTypeAllowlist::new(&[EventType::KernelDirective]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
         let oversized = vec![0xA5_u8; STATE_SLOT_CAPACITY + 1];
 
@@ -680,7 +729,12 @@ mod tests {
     fn ambiguous_append_poison_blocks_further_directives_until_restart() {
         let config = config("directive_ambiguous_append");
         let policy = EventTypeAllowlist::new(&[EventType::KernelDirective]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
 
         assert_eq!(
