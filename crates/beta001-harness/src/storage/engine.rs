@@ -260,8 +260,23 @@ impl StorageEngine {
         }
 
         // Persist frame with durability guarantee
-        reconciliation::reserve(&self.storage_dir, sequence_tick, &payload)?;
         let log_len = fs::metadata(&self.log_path).map(|m| m.len());
+        if let Err((cause, leftover)) =
+            reconciliation::reserve(&self.storage_dir, sequence_tick, &payload)
+        {
+            // The append was never attempted, so this is a definite rejection.
+            if let Some(reservation) = leftover {
+                *self.rejected.lock().unwrap() = Some(reconciliation::Rejected::with(
+                    &self.log_path,
+                    log_len,
+                    sequence_tick,
+                    &payload,
+                    Ok(reservation),
+                ));
+                *gate = Some(payload.execution_id);
+            }
+            return Err(cause);
+        }
         let mut wrote = false;
         let ack = match writer_guard.append_tracked(sequence_tick, payload.clone(), &mut wrote) {
             Ok(ack) => {

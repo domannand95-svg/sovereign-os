@@ -30,15 +30,41 @@ fn io(e: std::io::Error) -> EngineError {
     EngineError::IoError(e.to_string())
 }
 
+/// Hashes exactly the bytes the file reports as written.
+struct Recorded<W> {
+    file: W,
+    written: blake3::Hasher,
+}
+impl<W: std::io::Write> std::io::Write for Recorded<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(data)?;
+        self.written.update(&data[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 // Reserve the identity before the first possible log write. Never overwrite
 // another attempt. A torn reservation blocks reopening rather than granting it.
-pub(super) fn reserve(dir: &Path, tick: u64, p: &CommitRecordPayload) -> Result<(), EngineError> {
+// The error carries a digest of the reported bytes only when this call created
+// the file and then failed to remove it. A file it did not create has none.
+pub(super) fn reserve(
+    dir: &Path,
+    tick: u64,
+    p: &CommitRecordPayload,
+) -> Result<(), (EngineError, Option<blake3::Hash>)> {
     let path = dir.join(PENDING);
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&path)
-        .map_err(io)?;
+        .map_err(|e| (io(e), None))?;
+    let mut file = Recorded {
+        file,
+        written: blake3::Hasher::new(),
+    };
     let frame = CommitLogFrame {
         sequence_tick: tick,
         payload: p.clone(),
@@ -46,14 +72,12 @@ pub(super) fn reserve(dir: &Path, tick: u64, p: &CommitRecordPayload) -> Result<
     };
     let result = (|| -> Result<(), EngineError> {
         frame.write_to(&mut file)?;
-        file.sync_all().map_err(io)?;
+        file.file.sync_all().map_err(io)?;
         StorageEngine::sync_directory(dir).map_err(io)
     })();
-    drop(file);
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
+    let written = file.written.finalize();
+    drop(file.file);
+    result.map_err(|cause| (cause, fs::remove_file(path).err().map(|_| written)))
 }
 
 pub(super) fn clear(dir: &Path) -> Result<(), std::io::Error> {
@@ -66,8 +90,9 @@ fn digest(path: &Path) -> std::io::Result<(u64, blake3::Hash)> {
     Ok((len, hasher.finalize()))
 }
 
-/// Held only by the engine whose append returned an error with no log byte
-/// accepted and whose cleanup then failed. A leftover file proves nothing.
+/// Held only by the engine that created the reservation, whose append either
+/// returned an error with no log byte accepted or was never attempted, and whose
+/// cleanup then failed. A leftover file proves nothing.
 pub(super) struct Rejected {
     execution_id: ExecutionId,
     sequence_tick: u64,
@@ -92,6 +117,17 @@ impl Rejected {
         .write_to(&mut expected)
         .map(|_| expected.finalize())
         .map_err(std::io::Error::other);
+        Self::with(log_path, log_len, sequence_tick, payload, reservation)
+    }
+
+    /// `reservation` covers the exact bytes this engine put in the file.
+    pub(super) fn with(
+        log_path: &Path,
+        log_len: std::io::Result<u64>,
+        sequence_tick: u64,
+        payload: &CommitRecordPayload,
+        reservation: std::io::Result<blake3::Hash>,
+    ) -> Self {
         let log = log_len.and_then(|before| match digest(log_path)? {
             (len, hash) if len == before => Ok(hash),
             _ => Err(std::io::Error::other("commit log length changed")),
