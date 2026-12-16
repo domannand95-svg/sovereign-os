@@ -9,6 +9,10 @@ pub(in crate::storage) enum Fault {
     ReserveWrite,
     /// Removing commit.pending fails and leaves the file intact.
     Clear,
+    /// ReserveWrite, then the removal of the torn reservation fails too.
+    ReserveWriteThenClear,
+    /// Linking the reservation to its preserved name fails.
+    Preserve,
 }
 thread_local! { static FAULT: Cell<Option<Fault>> = const { Cell::new(None) }; }
 
@@ -50,6 +54,11 @@ impl Write for PendingFile {
             self.torn = true;
             return self.inner.write(&data[..3]);
         }
+        if trip(Fault::ReserveWriteThenClear) {
+            self.torn = true;
+            inject(Fault::Clear);
+            return self.inner.write(&data[..3]);
+        }
         self.inner.write(data)
     }
     fn flush(&mut self) -> Result<()> {
@@ -68,6 +77,13 @@ pub(super) mod fs {
             return Err(fail());
         }
         std::fs::remove_file(path)
+    }
+
+    pub(in super::super) fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+        if trip(Fault::Preserve) {
+            return Err(fail());
+        }
+        std::fs::hard_link(from, to)
     }
 
     pub(in super::super) struct OpenOptions(std::fs::OpenOptions);
