@@ -323,3 +323,20 @@ fn torn_reservation_with_failed_cleanup_fails_closed() {
     assert!(reopened.is_err());
     assert_eq!(files(dir.path()), held);
 }
+
+#[test]
+fn missing_or_wrong_log_baseline_is_not_proof() {
+    use crate::storage::engine::reconciliation::Rejected as Proof;
+    let r = rejected();
+    let len = r.before.log.len() as u64;
+    let held = files(r.dir.path());
+    for (label, baseline) in [
+        ("unreadable", Err(std::io::Error::other("no baseline"))),
+        ("grew during append", Ok(len - 1)),
+        ("shrank during append", Ok(len + 1)),
+    ] {
+        *r.e.rejected.lock().unwrap() = Some(Proof::new(&r.e.log_path, baseline, 2, &r.p));
+        println!("BASELINE {label}");
+        stays_fenced(&r, label, &held);
+    }
+}
