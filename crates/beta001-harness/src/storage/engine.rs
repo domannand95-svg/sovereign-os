@@ -271,7 +271,7 @@ impl StorageEngine {
                     log_len,
                     sequence_tick,
                     &payload,
-                    Ok(reservation),
+                    Ok(*reservation),
                 ));
                 *gate = Some(payload.execution_id);
             }

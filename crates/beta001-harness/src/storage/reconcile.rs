@@ -54,7 +54,7 @@ pub(super) fn reserve(
     dir: &Path,
     tick: u64,
     p: &CommitRecordPayload,
-) -> Result<(), (EngineError, Option<blake3::Hash>)> {
+) -> Result<(), (EngineError, Option<Box<blake3::Hash>>)> {
     let path = dir.join(PENDING);
     let file = fs::OpenOptions::new()
         .create_new(true)
@@ -77,7 +77,12 @@ pub(super) fn reserve(
     })();
     let written = file.written.finalize();
     drop(file.file);
-    result.map_err(|cause| (cause, fs::remove_file(path).err().map(|_| written)))
+    result.map_err(|cause| {
+        (
+            cause,
+            fs::remove_file(path).err().map(|_| Box::new(written)),
+        )
+    })
 }
 
 pub(super) fn clear(dir: &Path) -> Result<(), std::io::Error> {
