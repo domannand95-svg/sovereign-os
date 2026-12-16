@@ -11,6 +11,18 @@ pub(in crate::storage) enum Fault {
     Clear,
     /// ReserveWrite, then the removal of the torn reservation fails too.
     ReserveWriteThenClear,
+    /// The first reservation write fails with nothing written. Removal fails.
+    ReserveNothingThenClear,
+    /// Three bytes reach the file but only two are reported. Removal fails.
+    ReserveUnreportedThenClear,
+    /// ReserveWriteThenClear, while the sibling commit.log grows by one byte.
+    ReserveLogGrownThenClear,
+    /// The complete reservation is written, then its sync fails.
+    ReserveSync,
+    /// ReserveSync, then the removal of the complete reservation fails too.
+    ReserveSyncThenClear,
+    /// A file named `planted` becomes commit.pending just before creation.
+    Appears,
     /// Linking the reservation to its preserved name fails.
     Preserve,
 }
@@ -39,9 +51,17 @@ fn fail() -> Error {
 pub(super) struct PendingFile {
     inner: std::fs::File,
     torn: bool,
+    path: std::path::PathBuf,
 }
 impl PendingFile {
     pub(super) fn sync_all(&self) -> Result<()> {
+        if trip(Fault::ReserveSync) {
+            return Err(fail());
+        }
+        if trip(Fault::ReserveSyncThenClear) {
+            inject(Fault::Clear);
+            return Err(fail());
+        }
         self.inner.sync_all()
     }
 }
@@ -57,6 +77,26 @@ impl Write for PendingFile {
         if trip(Fault::ReserveWriteThenClear) {
             self.torn = true;
             inject(Fault::Clear);
+            return self.inner.write(&data[..3]);
+        }
+        if trip(Fault::ReserveNothingThenClear) {
+            self.torn = true;
+            inject(Fault::Clear);
+            return Err(fail());
+        }
+        if trip(Fault::ReserveUnreportedThenClear) {
+            self.torn = true;
+            inject(Fault::Clear);
+            self.inner.write_all(&data[..3])?;
+            return Ok(2);
+        }
+        if trip(Fault::ReserveLogGrownThenClear) {
+            self.torn = true;
+            inject(Fault::Clear);
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(self.path.with_file_name("commit.log"))?
+                .write_all(b"S")?;
             return self.inner.write(&data[..3]);
         }
         self.inner.write(data)
@@ -100,9 +140,14 @@ pub(super) mod fs {
             self
         }
         pub(in super::super) fn open(&self, path: impl AsRef<Path>) -> Result<PendingFile> {
+            let path = path.as_ref();
+            if trip(Fault::Appears) {
+                std::fs::rename(path.with_file_name("planted"), path)?;
+            }
             Ok(PendingFile {
                 inner: self.0.open(path)?,
                 torn: false,
+                path: path.to_path_buf(),
             })
         }
     }
