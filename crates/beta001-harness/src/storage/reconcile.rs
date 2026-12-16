@@ -60,6 +60,90 @@ pub(super) fn clear(dir: &Path) -> Result<(), std::io::Error> {
     fs::remove_file(dir.join(PENDING))
 }
 
+fn digest(path: &Path) -> std::io::Result<(u64, blake3::Hash)> {
+    let mut hasher = blake3::Hasher::new();
+    let len = std::io::copy(&mut File::open(path)?, &mut hasher)?;
+    Ok((len, hasher.finalize()))
+}
+
+/// Held only by the engine whose append returned an error with no log byte
+/// accepted and whose cleanup then failed. A leftover file proves nothing.
+pub(super) struct Rejected {
+    execution_id: ExecutionId,
+    sequence_tick: u64,
+    reservation: std::io::Result<blake3::Hash>,
+    log: std::io::Result<blake3::Hash>,
+}
+
+impl Rejected {
+    /// `log_len` is the length observed before the rejected append.
+    pub(super) fn new(
+        log_path: &Path,
+        log_len: std::io::Result<u64>,
+        sequence_tick: u64,
+        payload: &CommitRecordPayload,
+    ) -> Self {
+        let mut expected = blake3::Hasher::new();
+        let reservation = CommitLogFrame {
+            sequence_tick,
+            payload: payload.clone(),
+            checksum: CommitLogFrame::compute_checksum(sequence_tick, &payload.encode_canonical()),
+        }
+        .write_to(&mut expected)
+        .map(|_| expected.finalize())
+        .map_err(std::io::Error::other);
+        let log = log_len.and_then(|before| match digest(log_path)? {
+            (len, hash) if len == before => Ok(hash),
+            _ => Err(std::io::Error::other("commit log length changed")),
+        });
+        Self {
+            execution_id: payload.execution_id.clone(),
+            sequence_tick,
+            reservation,
+            log,
+        }
+    }
+
+    /// Call under the write gate. An error means the fence must remain.
+    pub(super) fn preserve(self, dir: &Path, log_path: &Path) -> Result<(), EngineError> {
+        let (id, tick) = (self.execution_id, self.sequence_tick);
+        let keep = || -> std::io::Result<()> {
+            let (reservation, log) = (self.reservation?, self.log?);
+            let pending = dir.join(PENDING);
+            let verify = |path: &Path| {
+                if digest(path)?.1 != reservation {
+                    return Err(std::io::Error::other("reservation changed"));
+                }
+                if digest(log_path)?.1 != log {
+                    return Err(std::io::Error::other("commit log changed"));
+                }
+                Ok(())
+            };
+            verify(&pending)?;
+            // A hard link refuses an existing name, so earlier evidence stays.
+            let name = format!("commit.rejected-{tick:020}-{}", reservation.to_hex());
+            let mut n = 0_u64;
+            let kept = loop {
+                let path = dir.join(format!("{name}.{n}"));
+                match fs::hard_link(&pending, &path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                    result => break result.map(|()| path)?,
+                }
+            };
+            StorageEngine::sync_directory(dir)?;
+            verify(&kept)?;
+            verify(&pending)?;
+            fs::remove_file(pending)
+        };
+        keep().map_err(|e| {
+            EngineError::IoError(format!(
+                "Rejected reservation for {} not preserved, writes remain fenced: {e}",
+                id.as_str()
+            ))
+        })
+    }
+}
+
 fn read_frame(reader: &mut BufReader<File>) -> Option<CommitLogFrame> {
     let start = reader.stream_position().ok()?;
     let frame = CommitLogFrame::read_from(&mut *reader, DEFAULT_MAX_FRAME_PAYLOAD_BYTES).ok()?;
