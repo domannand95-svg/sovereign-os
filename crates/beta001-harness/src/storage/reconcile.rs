@@ -300,3 +300,9 @@ fn inspect(dir: &Path, tick: u64, expected: &CommitRecordPayload) -> Option<Reco
     }
     result
 }
+
+#[cfg(test)]
+#[path = "test_pending_io.rs"]
+pub(super) mod test_pending_io;
+#[cfg(test)]
+use test_pending_io::fs;

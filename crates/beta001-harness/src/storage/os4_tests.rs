@@ -242,3 +242,6 @@ mod reconciliation;
 
 #[path = "os9_session.rs"]
 mod os9_session;
+
+#[path = "os4_pending_fault_tests.rs"]
+mod pending_faults;
