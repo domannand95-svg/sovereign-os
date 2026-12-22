@@ -310,7 +310,8 @@ pub fn snapshot_candidates_descending(
     config: &LedgerConfig,
 ) -> Result<SnapshotDiscovery, LedgerError> {
     let budget = Budget::discovery();
-    Ok(discover(config, &budget)?.discovery)
+    let tracked = discover(config, &budget)?;
+    Ok(tracked.discovery)
 }
 
 // Each owner drops payload storage before its corresponding charge, including
