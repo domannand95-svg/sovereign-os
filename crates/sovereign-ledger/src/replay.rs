@@ -99,7 +99,7 @@ pub struct ReplayIterator {
     config: LedgerConfig,
     segment_paths: Vec<(Lsn, PathBuf)>,
     current_segment_idx: usize,
-    current_segment_bytes: Vec<u8>,
+    current_segment_bytes: crate::segment_buffer::SegmentBuffer,
     offset: usize,
     expected_lsn: Lsn,
     terminated: bool,
@@ -108,6 +108,8 @@ pub struct ReplayIterator {
 impl ReplayIterator {
     pub fn bootstrap(config: LedgerConfig, start_from: Lsn) -> Result<Self, LedgerError> {
         config.validate()?;
+        let current_segment_bytes =
+            crate::segment_buffer::SegmentBuffer::new(config.max_segment_size)?;
 
         let mut segment_paths = Vec::new();
 
@@ -131,7 +133,7 @@ impl ReplayIterator {
             config,
             segment_paths,
             current_segment_idx: 0,
-            current_segment_bytes: Vec::new(),
+            current_segment_bytes,
             offset: 0,
             expected_lsn: start_from,
             terminated: false,
@@ -152,6 +154,8 @@ impl ReplayIterator {
         checkpoint_lsn: Lsn,
     ) -> Result<Self, LedgerError> {
         config.validate()?;
+        let current_segment_bytes =
+            crate::segment_buffer::SegmentBuffer::new(config.max_segment_size)?;
         let target_lsn = checkpoint_lsn.next()?;
         let segment_paths = enumerate_segments_strict(&config)?;
 
@@ -159,7 +163,7 @@ impl ReplayIterator {
             config,
             segment_paths,
             current_segment_idx: 0,
-            current_segment_bytes: Vec::new(),
+            current_segment_bytes,
             offset: 0,
             expected_lsn: Lsn(0),
             terminated: false,
@@ -199,12 +203,11 @@ impl ReplayIterator {
 
     fn load_current_segment(&mut self) -> Result<(), LedgerError> {
         if self.current_segment_idx >= self.segment_paths.len() {
-            self.current_segment_bytes.clear();
             return Ok(());
         }
 
         let path = &self.segment_paths[self.current_segment_idx].1;
-        self.current_segment_bytes = crate::witness::bounded(path, self.config.max_segment_size)?;
+        self.current_segment_bytes.load(path)?;
         self.offset = 0;
 
         Ok(())
@@ -224,6 +227,9 @@ impl ReplayIterator {
             }
 
             if self.offset >= self.current_segment_bytes.len() {
+                // Only the next call establishes exhaustion. Checkpoint positioning
+                // may still rewind the last record returned from this segment.
+                self.current_segment_bytes.release();
                 self.current_segment_idx += 1;
 
                 if self.current_segment_idx >= self.segment_paths.len() {

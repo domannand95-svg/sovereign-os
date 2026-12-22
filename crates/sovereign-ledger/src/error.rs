@@ -8,6 +8,8 @@ pub enum LedgerError {
     InvalidChecksum,
     LsnSequenceGap,
     SegmentCorrupted,
+    /// Segment reader configuration, reservation or allocation was refused.
+    SegmentResourceRefused,
     StorageExhausted,
     UnsupportedVersion,
     WriteViolation,
@@ -22,6 +24,9 @@ impl fmt::Display for LedgerError {
             LedgerError::InvalidChecksum => f.write_str("ledger checksum validation failed"),
             LedgerError::LsnSequenceGap => f.write_str("ledger LSN sequence gap detected"),
             LedgerError::SegmentCorrupted => f.write_str("ledger segment corruption detected"),
+            LedgerError::SegmentResourceRefused => {
+                f.write_str("ledger segment buffer resources refused")
+            }
             LedgerError::StorageExhausted => f.write_str("ledger storage exhausted"),
             LedgerError::UnsupportedVersion => f.write_str("unsupported ledger format version"),
             LedgerError::WriteViolation => f.write_str("ledger write violation"),

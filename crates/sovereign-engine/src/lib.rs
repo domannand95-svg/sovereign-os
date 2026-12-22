@@ -312,6 +312,86 @@ mod tests {
     }
 
     #[test]
+    fn os5_v10_directive_configuration_refusal() {
+        let cfg = config("os5_v10");
+        let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
+        let mut engine = SovereignEngine::boot(&cfg, LsnMapper).unwrap();
+        let first =
+            RegistryNode::new(RegistryNodeType::Capability, b"one".to_vec(), vec![]).unwrap();
+        let second =
+            RegistryNode::new(RegistryNodeType::Capability, b"two".to_vec(), vec![]).unwrap();
+        let payload = RegistryLedgerSync::serialize_node(&second);
+        engine
+            .submit_directive(
+                &policy,
+                &LsnMapper,
+                EventType::RegistryMutation,
+                &RegistryLedgerSync::serialize_node(&first),
+            )
+            .unwrap();
+        let root = sovereign_ledger::compute_state_root(engine.state());
+        let before = sovereign_ledger::discover_ledger_tail(&cfg).unwrap();
+        assert_eq!(before.tail_lsn, Some(Lsn(0)));
+
+        engine.config.max_segment_size = isize::MAX as usize + 1;
+        assert_eq!(
+            engine
+                .submit_directive(&policy, &LsnMapper, EventType::RegistryMutation, &payload)
+                .unwrap_err(),
+            DirectiveError::Ledger(LedgerError::SegmentResourceRefused)
+        );
+        assert_eq!(
+            sovereign_ledger::discover_ledger_tail(&cfg).unwrap(),
+            before
+        );
+        assert_eq!(engine.final_lsn(), before.tail_lsn);
+        assert_eq!(sovereign_ledger::compute_state_root(engine.state()), root);
+        assert!(engine.registry().contains(&first.caid()));
+        assert!(!engine.registry().contains(&second.caid()));
+        assert!(!engine.requires_restart);
+
+        engine.config.max_segment_size = cfg.max_segment_size;
+        assert_eq!(
+            engine
+                .submit_directive(&policy, &LsnMapper, EventType::RegistryMutation, &payload)
+                .unwrap()
+                .lsn,
+            Lsn(1)
+        );
+        fs::remove_dir_all(&cfg.storage_root).unwrap();
+        fs::remove_file(cfg.storage_root.with_extension("trusted-history")).unwrap();
+    }
+
+    #[test]
+    fn os5_v11_registry_configuration_refusal() {
+        let mut cfg = config("os5_v11");
+        let node =
+            RegistryNode::new(RegistryNodeType::Capability, b"registry".to_vec(), vec![]).unwrap();
+        let mut writer = LedgerAppendEngine::bootstrap(cfg.clone()).unwrap();
+        writer
+            .append(
+                EventType::RegistryMutation,
+                &RegistryLedgerSync::serialize_node(&node),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let restored = initialize_from_snapshot_or_replay(&cfg, LsnMapper).unwrap();
+        assert_eq!(restored.final_lsn, Some(Lsn(0)));
+        assert!(rebuild_registry::<MappingError>(&cfg, restored.final_lsn)
+            .unwrap()
+            .0
+            .contains(&node.caid()));
+        cfg.max_segment_size = isize::MAX as usize + 1;
+        assert!(matches!(
+            rebuild_registry::<MappingError>(&cfg, restored.final_lsn),
+            Err(EngineBootError::Ledger(LedgerError::SegmentResourceRefused))
+        ));
+        fs::remove_dir_all(&cfg.storage_root).unwrap();
+        fs::remove_file(cfg.storage_root.with_extension("trusted-history")).unwrap();
+    }
+
+    #[test]
     fn empty_storage_boots_empty_engine() {
         let config = config("empty");
         let engine = SovereignEngine::boot(&config, LsnMapper).unwrap();

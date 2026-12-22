@@ -40,6 +40,7 @@ pub mod state_root;
 pub use state_root::{compute_state_root, compute_state_root_from_encoded, DOMAIN_SEPARATOR};
 mod restore;
 mod scan;
+mod segment_buffer;
 mod tail;
 mod witness;
 pub use restore::{

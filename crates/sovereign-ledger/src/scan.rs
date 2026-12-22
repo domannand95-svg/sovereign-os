@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub(crate) struct RecordCursor {
     config: LedgerConfig,
-    data: Vec<u8>,
+    data: crate::segment_buffer::SegmentBuffer,
     offset: usize,
     expected_lsn: Lsn,
     max_record_payload_size: usize,
@@ -22,9 +22,11 @@ impl RecordCursor {
         config: &LedgerConfig,
         expected_lsn: Lsn,
     ) -> Result<Self, LedgerError> {
+        let mut data = crate::segment_buffer::SegmentBuffer::new(config.max_segment_size)?;
+        data.load(path)?;
         Ok(Self {
             config: config.clone(),
-            data: crate::witness::bounded(path, config.max_segment_size)?,
+            data,
             offset: 0,
             expected_lsn,
             max_record_payload_size: config.max_record_payload_size,

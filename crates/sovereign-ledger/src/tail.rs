@@ -11,6 +11,7 @@ pub struct TailDiscovery {
 }
 
 pub fn discover_ledger_tail(config: &LedgerConfig) -> Result<TailDiscovery, LedgerError> {
+    crate::segment_buffer::allowance(config.max_segment_size)?;
     let segments = enumerate_segments_strict(config)?;
     let mut tail_lsn: Option<Lsn> = None;
     let mut records_validated = 0;
