@@ -57,6 +57,7 @@ pub(crate) fn commit(config: &LedgerConfig, lsn: Lsn, record: &[u8]) -> Result<(
         .map_err(|_| LedgerError::CommitAmbiguous)
 }
 
+#[cfg(test)]
 pub(crate) fn bounded(path: &Path, limit: usize) -> Result<Vec<u8>, LedgerError> {
     let invalid = |_| LedgerError::SegmentCorrupted;
     let meta = path.symlink_metadata().map_err(invalid)?;

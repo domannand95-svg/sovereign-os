@@ -9,7 +9,7 @@ use crate::error::{
     FallbackReason, RejectedSnapshot, RejectionReason, RestorationError, RestorationResult,
 };
 use crate::replay::{LedgerStateReplayer, ReplayError, ReplayIterator};
-use crate::snapshot::snapshot_candidates_descending;
+use crate::snapshot::{discover, Budget};
 use crate::state_root::compute_state_root_from_encoded;
 use crate::tail::discover_ledger_tail;
 use crate::{LedgerConfig, Lsn};
@@ -105,7 +105,9 @@ where
         });
     };
 
-    let discovery = snapshot_candidates_descending(config).map_err(RestorationError::Ledger)?;
+    let budget = Budget::discovery();
+    let mut tracked = discover(config, &budget).map_err(RestorationError::Ledger)?;
+    let discovery = &mut tracked.discovery;
     let had_snapshot_files = !discovery.candidates.is_empty() || !discovery.rejected.is_empty();
     let mut validation = SnapshotValidationCounters {
         filename_mismatch: discovery
@@ -114,14 +116,15 @@ where
             .filter(|rejected| rejected.reason == RejectionReason::FilenameMismatch)
             .count() as u64,
         envelope_valid: discovery.candidates.len() as u64,
-        rejections: discovery.rejected,
+        rejections: std::mem::take(&mut discovery.rejected),
         ..SnapshotValidationCounters::default()
     };
     let mut validation_fallback = None;
     let mut selected = None;
     let replayer = LedgerStateReplayer::new(mapper);
 
-    for candidate in discovery.candidates {
+    for held in tracked.into_candidates() {
+        let candidate = &held.candidate;
         validation.candidates_checked += 1;
 
         if candidate.lsn > tail_lsn {
@@ -346,6 +349,48 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    fn os5_sv10_sv11_prefix_and_replay_lifetimes() {
+        struct Observe<'a>(&'a std::cell::RefCell<Vec<(u64, usize)>>);
+        impl LedgerEventMapper for Observe<'_> {
+            type Error = MappingError;
+            fn map<'p>(
+                &self,
+                event: &EventRecord<'p>,
+            ) -> Result<MappedLedgerWrite<'p>, Self::Error> {
+                self.0
+                    .borrow_mut()
+                    .push((event.lsn.get(), crate::snapshot::LIVE.get()));
+                mapper().map(event)
+            }
+        }
+        for valid in [true, false] {
+            let cfg = test_config(if valid { "sv10_delta" } else { "sv11_full" });
+            append(&cfg, &[b"first", b"second", b"third"]);
+            let mut state = StateVector::new();
+            let coord = StateCoordinate::new(7).unwrap();
+            state.write(coord, b"first").unwrap();
+            write_snapshot_with_root(&cfg, Lsn(0), &state).unwrap();
+            let mut live = sovereign_core_asm::snapshot::encode(&state).len();
+            if valid {
+                state.write(coord, b"second").unwrap();
+            }
+            write_snapshot_with_root(&cfg, Lsn(1), &state).unwrap();
+            live += sovereign_core_asm::snapshot::encode(&state).len();
+            let records = std::cell::RefCell::new(Vec::new());
+            let out = initialize_from_snapshot_or_replay(&cfg, Observe(&records)).unwrap();
+            assert_eq!(out.diagnostics.validation.selected, valid.then_some(Lsn(1)));
+            let mut expected = vec![(0, live), (1, live)];
+            if !valid {
+                expected.extend([(0, 0), (1, 0)]);
+            }
+            expected.push((2, 0));
+            assert_eq!(records.into_inner(), expected);
+            assert_eq!(out.state.get(coord).read_bytes(), b"third");
+            fs::remove_dir_all(&cfg.storage_root).unwrap();
+            fs::remove_file(cfg.storage_root.with_extension("trusted-history")).unwrap();
+        }
+    }
     #[test]
     fn empty_ledger_returns_empty_state() {
         let config = test_config("empty");

@@ -13,6 +13,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::segment::sync_directory;
+mod buffer;
+pub(crate) use buffer::Budget;
+#[cfg(test)]
+pub(crate) use buffer::LIVE;
+use buffer::{io_error, Block, Charge, ENVELOPE};
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"SOSN";
 pub const SNAPSHOT_FORMAT_VERSION: u16 = 1;
@@ -181,13 +186,26 @@ impl LedgerSnapshotManager {
         config: &LedgerConfig,
         associated_lsn: Lsn,
     ) -> Result<(SnapshotHeader, Vec<u8>), LedgerError> {
+        let budget = Budget::single();
+        let (header, payload) = Self::read_charged(config, associated_lsn, &budget, ENVELOPE)?;
+        // Ownership escapes. Only accounting ends here.
+        Ok((header, payload.bytes))
+    }
+
+    fn read_charged<'a>(
+        config: &LedgerConfig,
+        associated_lsn: Lsn,
+        budget: &'a Budget,
+        retained: usize,
+    ) -> Result<(SnapshotHeader, Block<'a>), LedgerError> {
         config.validate()?;
 
         let path = config
             .storage_root
             .join(format!("{:016x}.snap", associated_lsn.get()));
 
-        let bytes = crate::witness::bounded(&path, 64 * 1024 * 1024)?;
+        let envelope = buffer::read(&path, budget, ENVELOPE)?;
+        let bytes = &envelope.bytes;
         let is_versioned = bytes.starts_with(&SNAPSHOT_MAGIC);
         let (format_version, header_len, lsn_range, root_range, payload_len_range) = if is_versioned
         {
@@ -268,6 +286,13 @@ impl LedgerSnapshotManager {
             return Err(LedgerError::InvalidChecksum);
         }
 
+        if payload_len > retained {
+            return Err(LedgerError::SnapshotResourceRefused);
+        }
+        let mut payload = Block::new(budget, payload_len)?;
+        payload
+            .bytes
+            .copy_from_slice(&bytes[payload_start..payload_end]);
         Ok((
             SnapshotHeader {
                 format_version,
@@ -275,7 +300,7 @@ impl LedgerSnapshotManager {
                 state_root_hash,
                 payload_len: payload_len as u32,
             },
-            bytes[payload_start..payload_end].to_vec(),
+            payload,
         ))
     }
 }
@@ -284,20 +309,80 @@ impl LedgerSnapshotManager {
 pub fn snapshot_candidates_descending(
     config: &LedgerConfig,
 ) -> Result<SnapshotDiscovery, LedgerError> {
-    config.validate()?;
+    let budget = Budget::discovery();
+    Ok(discover(config, &budget)?.discovery)
+}
 
-    if !config.storage_root.exists() {
-        return Ok(SnapshotDiscovery::new());
+// Each owner drops payload storage before its corresponding charge, including
+// on early exit. The iterator takes over the existing vector without collecting.
+pub(crate) struct Tracked<'a> {
+    pub(crate) discovery: SnapshotDiscovery,
+    retained: Charge<'a>,
+}
+
+pub(crate) struct Held<'a> {
+    pub(crate) candidate: SnapshotCandidate,
+    _charge: Charge<'a>,
+}
+
+struct Candidates<'a> {
+    iter: std::vec::IntoIter<SnapshotCandidate>,
+    retained: Charge<'a>,
+}
+
+impl<'a> Iterator for Candidates<'a> {
+    type Item = Held<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let candidate = self.iter.next()?;
+        let charge = self.retained.split(candidate.payload.capacity());
+        Some(Held {
+            candidate,
+            _charge: charge,
+        })
     }
+}
 
-    let mut discovery = SnapshotDiscovery::new();
-    let mut remaining = 128 * 1024 * 1024usize;
-    let mut retained = remaining;
-    let entries = fs::read_dir(&config.storage_root).map_err(|_| LedgerError::SegmentCorrupted)?;
+impl<'a> Tracked<'a> {
+    pub(crate) fn into_candidates(self) -> impl Iterator<Item = Held<'a>> {
+        Candidates {
+            iter: self.discovery.candidates.into_iter(),
+            retained: self.retained,
+        }
+    }
+}
 
+// Preserve the old exists/is_file treatment of ordinary metadata failures.
+fn metadata(path: &Path) -> Result<Option<fs::Metadata>, LedgerError> {
+    match path.metadata() {
+        Ok(meta) => Ok(Some(meta)),
+        Err(error) if error.kind() == std::io::ErrorKind::OutOfMemory => {
+            Err(LedgerError::SnapshotResourceRefused)
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+pub(crate) fn discover<'a>(
+    config: &LedgerConfig,
+    budget: &'a Budget,
+) -> Result<Tracked<'a>, LedgerError> {
+    config.validate()?;
+    let mut tracked = Tracked {
+        discovery: SnapshotDiscovery::new(),
+        retained: Charge::empty(budget),
+    };
+    if metadata(&config.storage_root)?.is_none() {
+        return Ok(tracked);
+    }
+    let discovery = &mut tracked.discovery;
+    #[cfg(not(test))]
+    let (mut remaining, mut retained) = (buffer::TOTAL, buffer::TOTAL);
+    #[cfg(test)]
+    let (mut remaining, mut retained) = (budget.first, budget.retention);
+    let entries = fs::read_dir(&config.storage_root).map_err(io_error)?;
     for entry in entries {
-        let path = entry.map_err(|_| LedgerError::SegmentCorrupted)?.path();
-        if !path.is_file() {
+        let path = entry.map_err(io_error)?.path();
+        if !metadata(&path)?.is_some_and(|meta| meta.is_file()) {
             continue;
         }
 
@@ -338,29 +423,28 @@ pub fn snapshot_candidates_descending(
             }
         };
 
-        // Bound both each read and the total retained snapshot payload.
-        let embedded_lsn = match crate::witness::bounded(&path, remaining.min(64 * 1024 * 1024)) {
-            Ok(bytes) => {
-                remaining -= bytes.len();
-                let lsn_bytes = if bytes.starts_with(&SNAPSHOT_MAGIC) {
-                    bytes.get(8..16)
-                } else {
-                    bytes.get(0..8)
-                };
-                let Some(lsn_bytes) = lsn_bytes else {
-                    discovery.rejected.push(RejectedSnapshot {
-                        lsn: Some(lsn),
-                        reason: RejectionReason::Malformed,
-                    });
-                    continue;
-                };
-                Lsn(u64::from_be_bytes(
-                    lsn_bytes
-                        .try_into()
-                        .map_err(|_| LedgerError::SegmentCorrupted)?,
-                ))
-            }
-            Err(_) => return Err(LedgerError::SegmentCorrupted),
+        // Only the first read consumes the cumulative input budget.
+        let embedded_lsn = {
+            let first = buffer::read(&path, budget, remaining)?;
+            let bytes = &first.bytes;
+            remaining -= bytes.len();
+            let lsn_bytes = if bytes.starts_with(&SNAPSHOT_MAGIC) {
+                bytes.get(8..16)
+            } else {
+                bytes.get(0..8)
+            };
+            let Some(lsn_bytes) = lsn_bytes else {
+                discovery.rejected.push(RejectedSnapshot {
+                    lsn: Some(lsn),
+                    reason: RejectionReason::Malformed,
+                });
+                continue;
+            };
+            Lsn(u64::from_be_bytes(
+                lsn_bytes
+                    .try_into()
+                    .map_err(|_| LedgerError::SegmentCorrupted)?,
+            ))
         };
 
         if embedded_lsn != lsn {
@@ -371,8 +455,10 @@ pub fn snapshot_candidates_descending(
             continue;
         }
 
-        match LedgerSnapshotManager::read_snapshot(config, lsn) {
-            Ok((header, payload)) if payload.len() <= retained => {
+        match LedgerSnapshotManager::read_charged(config, lsn, budget, retained) {
+            Ok((header, block)) => {
+                tracked.retained.absorb(block.charge);
+                let payload = block.bytes;
                 retained -= payload.len();
                 discovery.candidates.push(SnapshotCandidate {
                     lsn,
@@ -380,7 +466,6 @@ pub fn snapshot_candidates_descending(
                     payload,
                 });
             }
-            Ok(_) => return Err(LedgerError::SegmentCorrupted),
             Err(LedgerError::UnsupportedVersion) => {
                 discovery.rejected.push(RejectedSnapshot {
                     lsn: Some(lsn),
@@ -406,7 +491,7 @@ pub fn snapshot_candidates_descending(
     discovery
         .candidates
         .sort_by_key(|candidate| std::cmp::Reverse(candidate.lsn));
-    Ok(discovery)
+    Ok(tracked)
 }
 
 /// Encodes a state vector, computes its ADR 0001 root, and writes the snapshot.
@@ -461,6 +546,126 @@ mod tests {
         path
     }
 
+    #[test]
+    fn os5_sv2_sv3_maximum_envelope_and_trailing_data() {
+        let cfg = test_config("sv2");
+        let data = vec![42; ENVELOPE - SNAPSHOT_HEADER_LEN - SNAPSHOT_CHECKSUM_LEN];
+        let path = LedgerSnapshotManager::write_snapshot(&cfg, Lsn(1), [0; 32], &data).unwrap();
+        assert_eq!(path.metadata().unwrap().len(), ENVELOPE as u64);
+        assert_eq!(
+            LedgerSnapshotManager::read_snapshot(&cfg, Lsn(1))
+                .unwrap()
+                .1,
+            data
+        );
+        let path = LedgerSnapshotManager::write_snapshot(&cfg, Lsn(2), [0; 32], b"abc").unwrap();
+        OpenOptions::new()
+            .append(true)
+            .open(path)
+            .unwrap()
+            .write_all(b"!")
+            .unwrap();
+        assert_eq!(
+            LedgerSnapshotManager::read_snapshot(&cfg, Lsn(2)),
+            Err(LedgerError::SegmentCorrupted)
+        );
+        fs::remove_dir_all(cfg.storage_root).unwrap();
+    }
+
+    #[test]
+    fn os5_sv5_sv8_sv12_envelope_overlap_and_transfer() {
+        let cfg = test_config("sv5");
+        for n in 1..=2 {
+            LedgerSnapshotManager::write_snapshot(&cfg, Lsn(n), [0; 32], b"data").unwrap();
+        }
+        let mut b = Budget::discovery();
+        b.first = 120; // exactly two 60-byte first reads
+        let tracked = discover(&cfg, &b).unwrap();
+        assert_eq!(*b.events.borrow(), [60, 0, 60, 64, 4, 64, 4, 64, 68, 8]);
+        let mut iter = tracked.into_candidates();
+        let first = iter.next().unwrap();
+        assert_eq!(first.candidate.lsn, Lsn(2));
+        assert_eq!(LIVE.get(), 8);
+        drop(first);
+        assert_eq!(LIVE.get(), 4);
+        drop(iter);
+        assert_eq!(LIVE.get(), 0);
+        let list = snapshot_candidates_descending(&cfg).unwrap();
+        assert_eq!(LIVE.get(), 0);
+        let (_, data) = LedgerSnapshotManager::read_snapshot(&cfg, Lsn(1)).unwrap();
+        assert_eq!(LIVE.get(), 0);
+        assert_eq!(list.candidates[1].payload, b"data");
+        assert_eq!(data, b"data");
+        fs::remove_dir_all(cfg.storage_root).unwrap();
+    }
+
+    #[test]
+    fn os5_sv6_sv7_checksum_before_retention_before_copy() {
+        let cfg = test_config("sv7");
+        let path = LedgerSnapshotManager::write_snapshot(&cfg, Lsn(0), [0; 32], b"data").unwrap();
+        let mut b = Budget::discovery();
+        b.retention = 3;
+        assert!(matches!(
+            discover(&cfg, &b),
+            Err(LedgerError::SnapshotResourceRefused)
+        ));
+        assert_eq!(*b.events.borrow(), [60, 0, 60, 0]);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[SNAPSHOT_HEADER_LEN] ^= 1;
+        fs::write(path, bytes).unwrap();
+        let result = discover(&cfg, &b).unwrap();
+        assert_eq!(
+            result.discovery.rejected[0].reason,
+            RejectionReason::ChecksumMismatch
+        );
+        assert_eq!(*b.events.borrow(), [60, 0, 60, 0, 60, 0, 60, 0]);
+        fs::remove_dir_all(cfg.storage_root).unwrap();
+    }
+
+    #[test]
+    fn os5_sv9_first_second_and_copy_refusals() {
+        let cfg = test_config("sv9");
+        for n in 1..=2 {
+            LedgerSnapshotManager::write_snapshot(&cfg, Lsn(n), [0; 32], b"data").unwrap();
+        }
+        for event in [1, 3, 4, 6, 8, 9] {
+            let b = Budget::discovery();
+            b.fail_at.set(Some(event));
+            assert!(matches!(
+                discover(&cfg, &b),
+                Err(LedgerError::SnapshotResourceRefused)
+            ));
+            assert_eq!(LIVE.get(), 0);
+        }
+        fs::remove_dir_all(cfg.storage_root).unwrap();
+    }
+
+    #[test]
+    fn os5_sv15_valid_accumulation() {
+        let cfg = test_config("sv15");
+        let state = StateVector::new();
+        let size = sovereign_core_asm::snapshot::encode(&state).len()
+            + SNAPSHOT_HEADER_LEN
+            + SNAPSHOT_CHECKSUM_LEN;
+        let mut b = Budget::discovery();
+        b.first = 2 * size;
+        for n in 0..2 {
+            write_snapshot_with_root(&cfg, Lsn(n), &state).unwrap();
+        }
+        assert_eq!(discover(&cfg, &b).unwrap().discovery.len(), 2);
+        write_snapshot_with_root(&cfg, Lsn(2), &state).unwrap();
+        assert_eq!(snapshot_candidates_descending(&cfg).unwrap().len(), 3);
+        assert!(matches!(
+            discover(&cfg, &b),
+            Err(LedgerError::SnapshotResourceRefused)
+        ));
+        assert_eq!(LIVE.get(), 0);
+        println!(
+            "canonical envelope bytes {size}, first excess count {}",
+            buffer::TOTAL / size + 1
+        );
+        fs::remove_dir_all(cfg.storage_root).unwrap();
+    }
     #[test]
     fn snapshot_round_trip_succeeds() {
         let config = test_config("round_trip");

@@ -312,6 +312,65 @@ mod tests {
     }
 
     #[test]
+    fn os5_sv13_real_first_read_exhaustion_blocks_boot() {
+        use sovereign_ledger::{snapshot_candidates_descending, RejectionReason};
+        let cfg = config("sv13");
+        let node =
+            RegistryNode::new(RegistryNodeType::Capability, b"inert".to_vec(), vec![]).unwrap();
+        let mut writer = LedgerAppendEngine::bootstrap(cfg.clone()).unwrap();
+        writer
+            .append(
+                EventType::RegistryMutation,
+                &RegistryLedgerSync::serialize_node(&node),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(
+            sovereign_ledger::discover_ledger_tail(&cfg)
+                .unwrap()
+                .tail_lsn,
+            Some(Lsn(0))
+        );
+        // Embedded zero LSN disagrees with each filename. No second read is needed.
+        for n in 1..=2 {
+            fs::File::create(cfg.storage_root.join(format!("{n:016x}.snap")))
+                .unwrap()
+                .set_len(64 * 1024 * 1024)
+                .unwrap();
+        }
+        let before = snapshot_candidates_descending(&cfg).unwrap();
+        assert!(before.candidates.is_empty());
+        assert_eq!(before.rejected.len(), 2);
+        assert!(before
+            .rejected
+            .iter()
+            .all(|r| r.reason == RejectionReason::FilenameMismatch));
+        assert!(SovereignEngine::boot(&cfg, LsnMapper)
+            .unwrap()
+            .registry()
+            .contains(&node.caid()));
+        fs::write(cfg.storage_root.join("0000000000000003.snap"), [0; 8]).unwrap();
+        assert_eq!(
+            snapshot_candidates_descending(&cfg),
+            Err(LedgerError::SnapshotResourceRefused)
+        );
+        assert!(matches!(
+            initialize_from_snapshot_or_replay(&cfg, LsnMapper),
+            Err(RestorationError::Ledger(
+                LedgerError::SnapshotResourceRefused
+            ))
+        ));
+        assert!(matches!(
+            SovereignEngine::boot(&cfg, LsnMapper),
+            Err(EngineBootError::Restoration(RestorationError::Ledger(
+                LedgerError::SnapshotResourceRefused
+            )))
+        ));
+        fs::remove_dir_all(&cfg.storage_root).unwrap();
+        fs::remove_file(cfg.storage_root.with_extension("trusted-history")).unwrap();
+    }
+    #[test]
     fn os5_v10_directive_configuration_refusal() {
         let cfg = config("os5_v10");
         let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
