@@ -707,4 +707,129 @@ mod tests {
 
         let _ = fs::remove_dir_all(&config.storage_root);
     }
+
+    mod snapshot_list_tests {
+        use super::super::*;
+        use sovereign_core_asm::state::StateCoordinate;
+        use sovereign_ledger::domain_integration::MappedLedgerWrite;
+        use sovereign_registry::{RegistryNode, RegistryNodeType};
+        use std::fs;
+
+        #[derive(Clone, Copy)]
+        struct Mapper;
+        impl LedgerEventMapper for Mapper {
+            type Error = std::convert::Infallible;
+            fn map<'p>(
+                &self,
+                event: &EventRecord<'p>,
+            ) -> Result<MappedLedgerWrite<'p>, Self::Error> {
+                let slot = StateCoordinate::new(event.lsn.get() as u32).unwrap();
+                Ok(MappedLedgerWrite::new(slot, event.payload))
+            }
+        }
+
+        /// A ledger holding one inert registry node, removed on drop.
+        struct Dir(LedgerConfig);
+        impl Dir {
+            fn new(name: &str) -> Self {
+                let name = format!("os5_bv_engine_{name}_{}", std::process::id());
+                let root = std::env::temp_dir().join(name);
+                let _ = fs::remove_dir_all(&root);
+                let dir = Self(LedgerConfig::new(root));
+                let node =
+                    RegistryNode::new(RegistryNodeType::Capability, b"inert".to_vec(), vec![])
+                        .unwrap();
+                let mut writer = LedgerAppendEngine::bootstrap(dir.0.clone()).unwrap();
+                let payload = RegistryLedgerSync::serialize_node(&node);
+                writer
+                    .append(EventType::RegistryMutation, &payload)
+                    .unwrap();
+                writer.flush().unwrap();
+                dir
+            }
+            fn put(&self, name: &str, bytes: &[u8]) {
+                fs::write(self.0.storage_root.join(name), bytes).unwrap();
+            }
+            fn boot(&self) -> Result<SovereignEngine, EngineBootError<std::convert::Infallible>> {
+                SovereignEngine::boot(&self.0, Mapper)
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0.storage_root);
+                let _ = fs::remove_file(self.0.storage_root.with_extension("trusted-history"));
+            }
+        }
+
+        fn assert_refused(dir: &Dir, error: LedgerError, text: &str) {
+            let refused = dir.boot().err().unwrap();
+            let expected = EngineBootError::Restoration(RestorationError::Ledger(error));
+            assert_eq!(refused, expected);
+            assert_eq!(refused.to_string(), text);
+        }
+
+        #[test]
+        fn os5_bv22a_candidate_limit_blocks_boot() {
+            let dir = Dir::new("22a");
+            for lsn in 1..=2_049_u64 {
+                // Zero-payload legacy envelope: LSN, root, length, CRC32C.
+                let mut bytes = lsn.to_be_bytes().to_vec();
+                bytes.extend([0; 36]);
+                bytes.extend(sovereign_ledger::crc32c(&bytes).to_be_bytes());
+                dir.put(&format!("{lsn:016x}.snap"), &bytes);
+            }
+            assert_refused(
+                &dir,
+                LedgerError::SnapshotCandidateLimitReached,
+                "state restoration failed: ledger error: snapshot candidate limit reached",
+            );
+            let extra = dir.0.storage_root.join(format!("{:016x}.snap", 2_049));
+            fs::remove_file(extra).unwrap();
+            let engine = dir.boot().unwrap();
+            let validation = &engine.restoration().diagnostics.validation;
+            assert_eq!(validation.envelope_valid, 2_048);
+            assert_eq!(validation.rejections.len(), 2_048);
+        }
+
+        #[test]
+        fn os5_bv22a_slice_a_refusal_keeps_its_text() {
+            let dir = Dir::new("22s");
+            for n in 1..=2 {
+                let name = format!("{n:016x}.snap");
+                let file = fs::File::create(dir.0.storage_root.join(name)).unwrap();
+                file.set_len(64 * 1024 * 1024).unwrap();
+            }
+            dir.put("0000000000000003.snap", &[0; 8]);
+            assert_refused(
+                &dir,
+                LedgerError::SnapshotResourceRefused,
+                "state restoration failed: ledger error: snapshot resource refused",
+            );
+        }
+
+        /// A constructed display check. It is not an end-to-end storage failure.
+        #[test]
+        fn os5_bv22c_list_storage_refusal_display() {
+            let error: EngineBootError<std::convert::Infallible> = EngineBootError::Restoration(
+                RestorationError::Ledger(LedgerError::SnapshotListStorageRefused),
+            );
+            assert_eq!(
+                error.to_string(),
+                "state restoration failed: ledger error: snapshot list storage refused"
+            );
+        }
+
+        #[test]
+        fn os5_bv23_omitted_count_is_readable_after_boot() {
+            let dir = Dir::new("23");
+            for n in 0..2_053 {
+                dir.put(&format!("bad{n}.snap"), b"");
+            }
+            let engine = dir.boot().unwrap();
+            let validation = &engine.restoration().diagnostics.validation;
+            assert_eq!(validation.rejections.len(), 2_048);
+            assert_eq!(validation.rejections_omitted, 5);
+            assert_eq!(validation.filename_mismatch, 2_053);
+        }
+    }
 }

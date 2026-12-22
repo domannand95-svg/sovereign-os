@@ -8,7 +8,7 @@ use crate::{
 };
 use sovereign_core_asm::state::StateVector;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,6 +18,11 @@ pub(crate) use buffer::Budget;
 #[cfg(test)]
 pub(crate) use buffer::LIVE;
 use buffer::{io_error, Block, Charge, ENVELOPE};
+mod lists;
+#[cfg(test)]
+pub(crate) use lists::{fixtures, trace};
+use lists::{ListAccount, ListCharge};
+pub(crate) use lists::{ListLimits, ValidationAccount, LIMITS};
 
 pub const SNAPSHOT_MAGIC: [u8; 4] = *b"SOSN";
 pub const SNAPSHOT_FORMAT_VERSION: u16 = 1;
@@ -48,7 +53,17 @@ pub struct SnapshotCandidate {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SnapshotDiscovery {
     pub candidates: Vec<SnapshotCandidate>,
+    /// Details of the first rejections in directory order. This list is capped,
+    /// so its length is not the total. Add `rejections_omitted` for that.
     pub rejected: Vec<RejectedSnapshot>,
+    /// Rejections classified but left out of `rejected` only because of the cap.
+    ///
+    /// Zero can also mean that discovery did not run, or found no readable storage
+    /// folder. Files that discovery skips without classifying them are not
+    /// included: entries whose metadata cannot be read, entries that are not
+    /// regular files, names that are not valid UTF-8, and names that do not end
+    /// in `.snap`, ignoring case.
+    pub rejections_omitted: u64,
 }
 
 impl SnapshotDiscovery {
@@ -56,10 +71,12 @@ impl SnapshotDiscovery {
         Self::default()
     }
 
+    /// Whether there are no candidates. Rejections are not considered.
     pub fn is_empty(&self) -> bool {
         self.candidates.is_empty()
     }
 
+    /// Number of candidates. Rejections are not counted.
     pub fn len(&self) -> usize {
         self.candidates.len()
     }
@@ -306,6 +323,9 @@ impl LedgerSnapshotManager {
 }
 
 /// Discovers snapshot envelopes newest-first without decoding state payloads.
+///
+/// Returns [`LedgerError::SnapshotCandidateLimitReached`] when more than 2,048
+/// envelopes are valid, whatever else the folder holds.
 pub fn snapshot_candidates_descending(
     config: &LedgerConfig,
 ) -> Result<SnapshotDiscovery, LedgerError> {
@@ -319,6 +339,9 @@ pub fn snapshot_candidates_descending(
 pub(crate) struct Tracked<'a> {
     pub(crate) discovery: SnapshotDiscovery,
     retained: Charge<'a>,
+    lists: ListAccount,
+    /// Every filename mismatch, including those left out of the stored list.
+    pub(crate) filename_mismatch: u64,
 }
 
 pub(crate) struct Held<'a> {
@@ -329,6 +352,7 @@ pub(crate) struct Held<'a> {
 struct Candidates<'a> {
     iter: std::vec::IntoIter<SnapshotCandidate>,
     retained: Charge<'a>,
+    _list: ListCharge, // the whole list, until the iterator is dropped
 }
 
 impl<'a> Iterator for Candidates<'a> {
@@ -348,7 +372,27 @@ impl<'a> Tracked<'a> {
         Candidates {
             iter: self.discovery.candidates.into_iter(),
             retained: self.retained,
+            _list: self.lists.candidates,
         }
+    }
+
+    pub(crate) fn validation_account(&mut self) -> ValidationAccount {
+        self.lists.validation()
+    }
+
+    // Every rejection goes through here, whether it is stored or only counted.
+    fn reject(&mut self, lsn: Option<Lsn>, reason: RejectionReason) -> Result<(), LedgerError> {
+        if reason == RejectionReason::FilenameMismatch {
+            lists::count(&mut self.filename_mismatch)?;
+            #[cfg(test)]
+            trace::filename_mismatch(self.filename_mismatch);
+        }
+        let discovery = &mut self.discovery;
+        self.lists.reject(
+            &mut discovery.rejected,
+            &mut discovery.rejections_omitted,
+            RejectedSnapshot { lsn, reason },
+        )
     }
 }
 
@@ -367,22 +411,45 @@ pub(crate) fn discover<'a>(
     config: &LedgerConfig,
     budget: &'a Budget,
 ) -> Result<Tracked<'a>, LedgerError> {
+    discover_with(config, budget, LIMITS, list_paths)
+}
+
+pub(crate) fn list_paths(root: &Path) -> io::Result<impl Iterator<Item = io::Result<PathBuf>>> {
+    Ok(fs::read_dir(root)?.map(|entry| entry.map(|entry| entry.path())))
+}
+
+// Limits and listing are parameters so tests can reduce or order them.
+pub(crate) fn discover_with<'a, Paths>(
+    config: &LedgerConfig,
+    budget: &'a Budget,
+    limits: ListLimits,
+    list_paths: impl FnOnce(&Path) -> io::Result<Paths>,
+) -> Result<Tracked<'a>, LedgerError>
+where
+    Paths: Iterator<Item = io::Result<PathBuf>>,
+{
     config.validate()?;
     let mut tracked = Tracked {
         discovery: SnapshotDiscovery::new(),
         retained: Charge::empty(budget),
+        lists: ListAccount::new(limits),
+        filename_mismatch: 0,
     };
+    #[cfg(test)]
+    trace::seed(
+        &mut tracked.discovery.rejections_omitted,
+        &mut tracked.filename_mismatch,
+    );
     if metadata(&config.storage_root)?.is_none() {
         return Ok(tracked);
     }
-    let discovery = &mut tracked.discovery;
     #[cfg(not(test))]
     let (mut remaining, mut retained) = (buffer::TOTAL, buffer::TOTAL);
     #[cfg(test)]
     let (mut remaining, mut retained) = (budget.first, budget.retention);
-    let entries = fs::read_dir(&config.storage_root).map_err(io_error)?;
-    for entry in entries {
-        let path = entry.map_err(io_error)?.path();
+    let paths = list_paths(&config.storage_root).map_err(io_error)?;
+    for path in paths {
+        let path = path.map_err(io_error)?;
         if !metadata(&path)?.is_some_and(|meta| meta.is_file()) {
             continue;
         }
@@ -405,10 +472,7 @@ pub(crate) fn discover<'a>(
                 stem
             }
             _ => {
-                discovery.rejected.push(RejectedSnapshot {
-                    lsn: None,
-                    reason: RejectionReason::FilenameMismatch,
-                });
+                tracked.reject(None, RejectionReason::FilenameMismatch)?;
                 continue;
             }
         };
@@ -416,10 +480,7 @@ pub(crate) fn discover<'a>(
         let lsn = match u64::from_str_radix(stem, 16) {
             Ok(value) => Lsn(value),
             Err(_) => {
-                discovery.rejected.push(RejectedSnapshot {
-                    lsn: None,
-                    reason: RejectionReason::FilenameMismatch,
-                });
+                tracked.reject(None, RejectionReason::FilenameMismatch)?;
                 continue;
             }
         };
@@ -435,10 +496,7 @@ pub(crate) fn discover<'a>(
                 bytes.get(0..8)
             };
             let Some(lsn_bytes) = lsn_bytes else {
-                discovery.rejected.push(RejectedSnapshot {
-                    lsn: Some(lsn),
-                    reason: RejectionReason::Malformed,
-                });
+                tracked.reject(Some(lsn), RejectionReason::Malformed)?;
                 continue;
             };
             Lsn(u64::from_be_bytes(
@@ -449,49 +507,45 @@ pub(crate) fn discover<'a>(
         };
 
         if embedded_lsn != lsn {
-            discovery.rejected.push(RejectedSnapshot {
-                lsn: Some(lsn),
-                reason: RejectionReason::FilenameMismatch,
-            });
+            tracked.reject(Some(lsn), RejectionReason::FilenameMismatch)?;
             continue;
         }
 
         match LedgerSnapshotManager::read_charged(config, lsn, budget, retained) {
             Ok((header, block)) => {
+                // Any refusal comes before the payload charge moves, while the
+                // block still owns both its bytes and their charge.
+                tracked
+                    .lists
+                    .candidate_slot(&mut tracked.discovery.candidates)?;
                 tracked.retained.absorb(block.charge);
                 let payload = block.bytes;
                 retained -= payload.len();
-                discovery.candidates.push(SnapshotCandidate {
+                tracked.discovery.candidates.push(SnapshotCandidate {
                     lsn,
                     header,
                     payload,
                 });
             }
             Err(LedgerError::UnsupportedVersion) => {
-                discovery.rejected.push(RejectedSnapshot {
-                    lsn: Some(lsn),
-                    reason: RejectionReason::UnsupportedVersion,
-                });
+                tracked.reject(Some(lsn), RejectionReason::UnsupportedVersion)?;
             }
             Err(LedgerError::InvalidChecksum) => {
-                discovery.rejected.push(RejectedSnapshot {
-                    lsn: Some(lsn),
-                    reason: RejectionReason::ChecksumMismatch,
-                });
+                tracked.reject(Some(lsn), RejectionReason::ChecksumMismatch)?;
             }
             Err(LedgerError::SegmentCorrupted) => {
-                discovery.rejected.push(RejectedSnapshot {
-                    lsn: Some(lsn),
-                    reason: RejectionReason::Malformed,
-                });
+                tracked.reject(Some(lsn), RejectionReason::Malformed)?;
             }
             Err(error) => return Err(error),
         }
     }
 
-    discovery
+    // Each accepted name maps to one LSN, so there are no ties for an unstable
+    // sort to reorder. It works in place, without a scratch allocation.
+    tracked
+        .discovery
         .candidates
-        .sort_by_key(|candidate| std::cmp::Reverse(candidate.lsn));
+        .sort_unstable_by_key(|candidate| std::cmp::Reverse(candidate.lsn));
     Ok(tracked)
 }
 

@@ -10,6 +10,14 @@ pub enum LedgerError {
     SegmentCorrupted,
     /// Snapshot input budget, live storage or allocation was refused.
     SnapshotResourceRefused,
+    /// Discovery found more than 2,048 envelope-valid snapshot candidates.
+    SnapshotCandidateLimitReached,
+    /// Snapshot list storage or exact list-related accounting was refused.
+    ///
+    /// This includes checked arithmetic failure, allowance exhaustion, allocation
+    /// failure, unexpected capacity and diagnostic-counter overflow. The error
+    /// alone does not establish physical memory exhaustion.
+    SnapshotListStorageRefused,
     /// Segment reader configuration, reservation or allocation was refused.
     SegmentResourceRefused,
     StorageExhausted,
@@ -26,6 +34,10 @@ impl fmt::Display for LedgerError {
             LedgerError::InvalidChecksum => f.write_str("ledger checksum validation failed"),
             LedgerError::LsnSequenceGap => f.write_str("ledger LSN sequence gap detected"),
             LedgerError::SnapshotResourceRefused => f.write_str("snapshot resource refused"),
+            LedgerError::SnapshotCandidateLimitReached => {
+                f.write_str("snapshot candidate limit reached")
+            }
+            LedgerError::SnapshotListStorageRefused => f.write_str("snapshot list storage refused"),
             LedgerError::SegmentCorrupted => f.write_str("ledger segment corruption detected"),
             LedgerError::SegmentResourceRefused => {
                 f.write_str("ledger segment buffer resources refused")
