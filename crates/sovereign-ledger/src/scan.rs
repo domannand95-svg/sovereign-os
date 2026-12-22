@@ -102,24 +102,39 @@ impl RecordCursor {
     }
 }
 
-pub(crate) fn enumerate_segments_strict(
+fn visit_segments_strict(
     config: &LedgerConfig,
-) -> Result<Vec<(Lsn, PathBuf)>, LedgerError> {
+    mut visit: impl FnMut(Lsn, PathBuf),
+) -> Result<(), LedgerError> {
     if !config.storage_root.exists() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let mut segments = Vec::new();
     for entry in fs::read_dir(&config.storage_root).map_err(|_| LedgerError::SegmentCorrupted)? {
         let path = entry.map_err(|_| LedgerError::SegmentCorrupted)?.path();
         if !path.is_file() {
             continue;
         }
         if let Some(base) = strict_segment_base(&path)? {
-            segments.push((base, path));
+            visit(base, path);
         }
     }
+    Ok(())
+}
+
+pub(crate) fn enumerate_segments_strict(
+    config: &LedgerConfig,
+) -> Result<Vec<(Lsn, PathBuf)>, LedgerError> {
+    let mut segments = Vec::new();
+    visit_segments_strict(config, |base, path| segments.push((base, path)))?;
     segments.sort_by_key(|(lsn, _)| *lsn);
     Ok(segments)
+}
+
+/// The highest base LSN from the same complete listing, keeping no paths.
+pub(crate) fn highest_segment_strict(config: &LedgerConfig) -> Result<Option<Lsn>, LedgerError> {
+    let mut highest = None;
+    visit_segments_strict(config, |base, _| highest = highest.max(Some(base)))?;
+    Ok(highest)
 }
 
 /// Applies the strict segment naming rules to one regular file.

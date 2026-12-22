@@ -2,7 +2,7 @@
 
 use crate::config::{LedgerConfig, MAX_RECORD_OVERHEAD};
 use crate::record::{EventRecord, EventType};
-use crate::scan::enumerate_segments_strict;
+use crate::scan::highest_segment_strict;
 use crate::segment::{sync_directory, AtomicPublishStage};
 use crate::tail::discover_ledger_tail;
 use crate::{LedgerError, LedgerSegment, Lsn};
@@ -33,27 +33,43 @@ impl LedgerAppendEngine {
         }
         Self::cleanup_pending_files(&config)?;
 
-        let segments = enumerate_segments_strict(&config)?;
+        let highest = highest_segment_strict(&config)?;
         let discovery = discover_ledger_tail(&config)?;
         let next_lsn = match discovery.tail_lsn {
             Some(tail) => tail.next()?,
             None => Lsn::GENESIS,
         };
 
-        if let Some((base_lsn, path)) = segments.last() {
-            let is_empty_successor = *base_lsn == next_lsn
-                && path
-                    .metadata()
-                    .map_err(|_| LedgerError::SegmentCorrupted)?
-                    .len()
-                    == 0;
-            if is_empty_successor {
-                fs::remove_file(path).map_err(|_| LedgerError::WriteViolation)?;
-                Self::sync_storage_root(&config)?;
-            }
-        }
+        Self::remove_empty_successor(&config, highest, next_lsn)?;
 
         Ok(Self { config, next_lsn })
+    }
+
+    /// Removes the highest listed segment if it is empty and next in sequence.
+    ///
+    /// The size check and the removal are separate calls. This is not atomic,
+    /// and nothing here excludes another writer.
+    fn remove_empty_successor(
+        config: &LedgerConfig,
+        highest: Option<Lsn>,
+        next_lsn: Lsn,
+    ) -> Result<(), LedgerError> {
+        if highest != Some(next_lsn) {
+            return Ok(());
+        }
+        let path = config
+            .storage_root
+            .join(format!("{:016x}.seg", next_lsn.get()));
+        // Read the size now, never earlier: the listing may be out of date.
+        let size = path
+            .metadata()
+            .map_err(|_| LedgerError::SegmentCorrupted)?
+            .len();
+        if size == 0 {
+            fs::remove_file(path).map_err(|_| LedgerError::WriteViolation)?;
+            Self::sync_storage_root(config)?;
+        }
+        Ok(())
     }
 
     pub fn append(&mut self, event_type: EventType, payload: &[u8]) -> Result<Lsn, LedgerError> {
@@ -181,6 +197,9 @@ impl LedgerAppendEngine {
         self.next_lsn
     }
 }
+
+#[cfg(test)]
+mod bootstrap_checks;
 
 #[cfg(test)]
 mod tests {
