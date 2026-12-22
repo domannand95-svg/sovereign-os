@@ -238,7 +238,7 @@ fn rebuild_registry<MapperError>(
     }
 
     let mut replay =
-        ReplayIterator::bootstrap(config.clone(), Lsn(0)).map_err(EngineBootError::Ledger)?;
+        ReplayIterator::bootstrap_canonical(config.clone()).map_err(EngineBootError::Ledger)?;
     let mut projected_final_lsn = None;
 
     while let Some(record_result) = replay.next_record() {
@@ -250,6 +250,9 @@ fn rebuild_registry<MapperError>(
 
     Ok((graph, projected_final_lsn))
 }
+
+#[cfg(test)]
+mod canonical_checks;
 
 #[cfg(test)]
 mod tests {

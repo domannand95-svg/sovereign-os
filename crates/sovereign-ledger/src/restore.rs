@@ -204,8 +204,8 @@ where
         // An internally consistent snapshot is only a cache. Compare against
         // the committed prefix before selecting it, even at the exact tail.
         let mut prefix = StateVector::new();
-        let mut records =
-            ReplayIterator::bootstrap(config.clone(), Lsn(0)).map_err(RestorationError::Ledger)?;
+        let mut records = ReplayIterator::bootstrap_canonical(config.clone())
+            .map_err(RestorationError::Ledger)?;
         let replay = replayer
             .replay_through(&mut records, &mut prefix, Some(candidate.lsn))
             .map_err(map_replay_error)?;
@@ -250,7 +250,7 @@ where
             });
         }
 
-        let mut records = ReplayIterator::from_checkpoint_lsn(config.clone(), checkpoint_lsn)
+        let mut records = ReplayIterator::from_checkpoint_canonical(config.clone(), checkpoint_lsn)
             .map_err(RestorationError::Ledger)?;
         let summary = replayer
             .replay(&mut records, &mut state)
@@ -287,7 +287,7 @@ where
     };
     let mut state = StateVector::new();
     let mut records =
-        ReplayIterator::bootstrap(config.clone(), Lsn(0)).map_err(RestorationError::Ledger)?;
+        ReplayIterator::bootstrap_canonical(config.clone()).map_err(RestorationError::Ledger)?;
     let summary = replayer
         .replay(&mut records, &mut state)
         .map_err(map_replay_error)?;
