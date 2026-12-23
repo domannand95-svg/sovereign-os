@@ -84,10 +84,25 @@ fn map_replay_error<MapperError>(error: ReplayError<MapperError>) -> Restoration
 
 /// Restores state from the newest valid snapshot, or replays from genesis.
 ///
-/// The coordinator owns `mapper`. Snapshot validation does not require it;
-/// when replay is required, the mapper moves into exactly one replay attempt. All mutation occurs on a
-/// temporary state vector owned by this function, so an error never exposes a
-/// partially restored state.
+/// This function owns `mapper` until it returns, and uses the same mapper for
+/// every pass that needs one:
+///
+/// - A snapshot that passes its own checks is compared with the ledger by
+///   replaying the records up to its LSN through the mapper.
+/// - If they match and the ledger has later records, restoration attempts to
+///   replay those records through the mapper. It returns the updated state only
+///   if that pass succeeds and reaches the expected tail.
+/// - If they do not match, no older snapshot is tried. Full replay from the first
+///   record is attempted only if restoration has not already failed.
+///
+/// The mapper may therefore see the same record more than once, with no reset
+/// between passes. An error from it stops the restoration, including during the
+/// snapshot comparison. See [`LedgerEventMapper`] for the rules it must follow
+/// and for who accounts for its memory.
+///
+/// State changes are made only to temporary state vectors owned by this
+/// function, so an error never exposes a partially restored state. Side effects
+/// of the mapper itself are not undone.
 pub fn initialize_from_snapshot_or_replay<M>(
     config: &LedgerConfig,
     mapper: M,
