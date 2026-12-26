@@ -77,7 +77,12 @@ impl DeterministicDispatcher {
         let exec_id = &package.execution_response.execution_id;
 
         // 3. Atomic CAS Reservation (B012-004)
-        reservation_store.reserve(exec_id.as_str())?;
+        // One approval reserves one execution, even if its caller signs a second request.
+        reservation_store.reserve_authorized(
+            exec_id.as_str(),
+            package.proposal_response.proposal_id.as_str(),
+            &package.approval_receipt.receipt_id,
+        )?;
 
         // 4. Derive deterministic seed and execution context (B012-005)
         let current_root = current_tree.compute_state_root();

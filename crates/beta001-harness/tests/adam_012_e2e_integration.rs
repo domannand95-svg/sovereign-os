@@ -106,6 +106,7 @@ fn build_governed_evidence_package(
         prop_res,
         risk_ctx,
         receipt,
+        exec_req,
         exec_res,
         vec![inf],
         now,

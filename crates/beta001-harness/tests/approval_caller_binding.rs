@@ -130,6 +130,36 @@ fn an_approval_cannot_be_used_for_another_user() {
 }
 
 #[test]
+fn an_approval_cannot_be_used_from_another_session() {
+    let error = Case::refused(|case| {
+        case.request.session_id = SessionId::new("ses_portal_999".to_string()).unwrap();
+        case.sign_request();
+    });
+    assert!(matches!(error, AdmissionError::RelationalMismatch(text) if text.contains("session")));
+}
+
+#[test]
+fn text_moved_between_fields_is_a_different_proposal() {
+    let id = |session: &str, intent: &str| {
+        let request = ProposalRequest {
+            schema_version: SchemaVersionV1,
+            user_id: UserId::new("usr_alice_001".to_string()).unwrap(),
+            session_id: SessionId::new(session.to_string()).unwrap(),
+            intent: intent.to_string(),
+            proposed_operation: ProposedOperation::RequestReview,
+            source_evidence_references: vec![Sha256Digest::new("e".repeat(64)).unwrap()],
+            timestamp: Stamp::parse_from_rfc3339("2026-08-24T02:05:00Z").unwrap(),
+        };
+        let gate = ProposalAdmissionGate::new();
+        gate.admit_proposal(&request).unwrap().proposal_id
+    };
+    assert_ne!(
+        id("ses_1", "Do not delete X"),
+        id("ses_1Do not ", "delete X")
+    );
+}
+
+#[test]
 fn every_approval_field_is_covered_by_the_approver() {
     type Change = fn(&mut ApprovalReceipt);
     let changes: [(&str, Change); 6] = [

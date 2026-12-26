@@ -301,6 +301,7 @@ fn test_live_ollama_governed_execution() {
         prop_res,
         risk_ctx,
         approval_receipt,
+        exec_req,
         exec_res,
         vec![inference_record],
         now,

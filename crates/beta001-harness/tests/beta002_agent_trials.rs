@@ -163,6 +163,7 @@ fn build_trial_evidence_package(
         prop_res,
         risk_ctx,
         approval_receipt,
+        exec_req,
         exec_res,
         vec![inf_record],
         now,

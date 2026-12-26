@@ -13,13 +13,15 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::approval::{ApprovalReceipt, ApprovalValidationError};
 use crate::risk::RiskEvaluationContext;
+use crate::service::admission::{authorize, govern, AdmissionError};
 use crate::service::client::SanitizedProposalRequest;
 use crate::service::inference::InferenceGatewayAdapter;
 use crate::service_contract::{
-    ExecutionResponse, InferenceGateway, ProposalResponse, Sha256Digest, TransportStatus,
+    ExecutionRequest, ExecutionResponse, InferenceGateway, ProposalResponse, Sha256Digest,
+    TransportStatus,
 };
 
-pub const SERVICE_EVIDENCE_DOMAIN_TAG: &str = "SOVEREIGN_OS:SERVICE_EVIDENCE:v1";
+pub const SERVICE_EVIDENCE_DOMAIN_TAG: &str = "SOVEREIGN_OS:SERVICE_EVIDENCE:v2";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EvidenceClosureError {
@@ -42,6 +44,8 @@ pub struct ServiceEvidencePackage {
     pub proposal_response: ProposalResponse,
     pub risk_context: RiskEvaluationContext,
     pub approval_receipt: ApprovalReceipt,
+    /// The caller's signed request. Without it, a claimed execution proves nothing.
+    pub execution_request: ExecutionRequest,
     pub execution_response: ExecutionResponse,
     pub inference_records: Vec<InferenceGateway>,
     pub package_digest: Sha256Digest,
@@ -50,11 +54,13 @@ pub struct ServiceEvidencePackage {
 
 impl ServiceEvidencePackage {
     /// Builds and seals a ServiceEvidencePackage after verifying complete relational and hash integrity.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         sanitized_ingress: SanitizedProposalRequest,
         proposal_response: ProposalResponse,
         risk_context: RiskEvaluationContext,
         approval_receipt: ApprovalReceipt,
+        execution_request: ExecutionRequest,
         execution_response: ExecutionResponse,
         inference_records: Vec<InferenceGateway>,
         closed_timestamp: Stamp,
@@ -64,6 +70,7 @@ impl ServiceEvidencePackage {
             &proposal_response,
             &risk_context,
             &approval_receipt,
+            &execution_request,
             &execution_response,
             &inference_records,
             &closed_timestamp,
@@ -74,6 +81,7 @@ impl ServiceEvidencePackage {
             proposal_response,
             risk_context,
             approval_receipt,
+            execution_request,
             execution_response,
             inference_records,
             package_digest,
@@ -87,11 +95,13 @@ impl ServiceEvidencePackage {
     }
 
     /// Derives the canonical domain-separated package digest over length-prefixed component digests.
+    #[allow(clippy::too_many_arguments)]
     pub fn derive_package_digest(
         sanitized_ingress: &SanitizedProposalRequest,
         proposal_response: &ProposalResponse,
         risk_context: &RiskEvaluationContext,
         approval_receipt: &ApprovalReceipt,
+        execution_request: &ExecutionRequest,
         execution_response: &ExecutionResponse,
         inference_records: &[InferenceGateway],
         closed_timestamp: &Stamp,
@@ -138,6 +148,10 @@ impl ServiceEvidencePackage {
         // 7. Approval Receipt ID
         hasher.update(format!("{}:", approval_receipt.receipt_id.len()).as_bytes());
         hasher.update(approval_receipt.receipt_id.as_bytes());
+
+        // The caller's signature covers the whole request, receipt and proposal
+        hasher.update(format!("{}:", execution_request.signature.len()).as_bytes());
+        hasher.update(execution_request.signature.as_bytes());
 
         // 8. Execution ID
         hasher.update(format!("{}:", execution_response.execution_id.as_str().len()).as_bytes());
@@ -290,44 +304,8 @@ impl ServiceEvidencePackage {
         }
 
         // 3. Recompute Proposal Intake Provenance Hash (F011-004)
-        let mut prop_hasher = Sha256::new();
-        prop_hasher.update(
-            self.sanitized_ingress
-                .original_request
-                .user_id
-                .as_str()
-                .as_bytes(),
-        );
-        prop_hasher.update(
-            self.sanitized_ingress
-                .original_request
-                .session_id
-                .as_str()
-                .as_bytes(),
-        );
-        prop_hasher.update(self.sanitized_ingress.original_request.intent.as_bytes());
-        prop_hasher.update(
-            format!(
-                "{:?}",
-                self.sanitized_ingress.original_request.proposed_operation
-            )
-            .as_bytes(),
-        );
-        for evidence in &self
-            .sanitized_ingress
-            .original_request
-            .source_evidence_references
-        {
-            prop_hasher.update(evidence.as_str().as_bytes());
-        }
-        prop_hasher.update(
-            self.sanitized_ingress
-                .original_request
-                .timestamp
-                .to_rfc3339()
-                .as_bytes(),
-        );
-        let expected_prop_digest = hex::encode(prop_hasher.finalize());
+        let (proposal, risk) = govern(&self.sanitized_ingress.original_request);
+        let expected_prop_digest = &proposal.provenance_digest;
 
         if expected_prop_digest != self.proposal_response.provenance_digest.as_str() {
             return Err(EvidenceClosureError::IntegrityViolation(
@@ -335,8 +313,7 @@ impl ServiceEvidencePackage {
             ));
         }
 
-        let expected_prop_id = format!("prop_{}", &expected_prop_digest[..24]);
-        if expected_prop_id != self.proposal_response.proposal_id.as_str() {
+        if proposal.proposal_id != self.proposal_response.proposal_id.as_str() {
             return Err(EvidenceClosureError::IntegrityViolation(
                 "Derived proposal_id does not match ProposalResponse proposal_id".to_string(),
             ));
@@ -350,8 +327,36 @@ impl ServiceEvidencePackage {
             ));
         }
 
-        // 4. Validate Approval Receipt Cryptographic Integrity (F011-004)
-        self.approval_receipt.validate_integrity()?;
+        if risk != self.risk_context {
+            return Err(EvidenceClosureError::IntegrityViolation(
+                "RiskEvaluationContext does not match the risk derived from the request"
+                    .to_string(),
+            ));
+        }
+
+        // 4. Verify the approval and the caller's signed request against that proposal, and
+        // that the claimed execution is the one they authorize (F011-004)
+        let execution_id = authorize(
+            &self.execution_request,
+            &proposal,
+            &risk,
+            &self.approval_receipt,
+        )
+        .map_err(|error| match error {
+            AdmissionError::InvalidApproval(reason) => {
+                EvidenceClosureError::ApprovalValidationFailed(reason)
+            }
+            other => EvidenceClosureError::RelationalMismatch(format!("{other:?}")),
+        })?;
+        if self.execution_request.session_id != *session_id
+            || self.execution_response.execution_id != execution_id
+            || self.execution_response.timestamp != self.execution_request.timestamp
+        {
+            return Err(EvidenceClosureError::RelationalMismatch(
+                "ExecutionResponse is not the one authorized by the signed ExecutionRequest"
+                    .to_string(),
+            ));
+        }
 
         // 5. Recompute Inference Record Seals (F011-004, F011-005)
         for (idx, inf) in self.inference_records.iter().enumerate() {
@@ -404,6 +409,7 @@ impl ServiceEvidencePackage {
             &self.proposal_response,
             &self.risk_context,
             &self.approval_receipt,
+            &self.execution_request,
             &self.execution_response,
             &self.inference_records,
             &self.closed_timestamp,

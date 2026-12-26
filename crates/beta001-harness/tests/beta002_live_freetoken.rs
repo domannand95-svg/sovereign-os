@@ -378,6 +378,7 @@ fn test_ft_b2_009_and_010_governed_dispatch_and_idempotent_replay() {
         prop_res,
         risk_ctx,
         approval_receipt,
+        exec_req,
         exec_res,
         vec![record],
         now,

@@ -21,6 +21,7 @@ fn setup_end_to_end_fixtures() -> (
     beta001_harness::service_contract::ProposalResponse,
     beta001_harness::risk::RiskEvaluationContext,
     ApprovalReceipt,
+    ExecutionRequest,
     beta001_harness::service_contract::ExecutionResponse,
     Vec<beta001_harness::service_contract::InferenceGateway>,
 ) {
@@ -127,6 +128,7 @@ fn setup_end_to_end_fixtures() -> (
         prop_res,
         risk_ctx,
         receipt,
+        exec_req,
         exec_res,
         vec![inf1, inf2],
     )
@@ -134,7 +136,7 @@ fn setup_end_to_end_fixtures() -> (
 
 #[test]
 fn test_f011_001_and_002_build_package_and_verify_seal() {
-    let (sanitized, prop, risk, receipt, exec, inferences) = setup_end_to_end_fixtures();
+    let (sanitized, prop, risk, receipt, request, exec, inferences) = setup_end_to_end_fixtures();
     let closed_time = Stamp::now();
 
     let package = ServiceEvidencePackage::build(
@@ -142,6 +144,7 @@ fn test_f011_001_and_002_build_package_and_verify_seal() {
         prop,
         risk,
         receipt,
+        request,
         exec,
         inferences,
         closed_time,
@@ -151,14 +154,14 @@ fn test_f011_001_and_002_build_package_and_verify_seal() {
     assert_eq!(package.closed_timestamp, closed_time);
     assert_eq!(
         SERVICE_EVIDENCE_DOMAIN_TAG,
-        "SOVEREIGN_OS:SERVICE_EVIDENCE:v1"
+        "SOVEREIGN_OS:SERVICE_EVIDENCE:v2"
     );
     assert!(package.verify_chain().is_ok());
 }
 
 #[test]
 fn test_f011_003_relational_mismatches_fail_verification() {
-    let (sanitized, prop, risk, receipt, exec, inferences) = setup_end_to_end_fixtures();
+    let (sanitized, prop, risk, receipt, request, exec, inferences) = setup_end_to_end_fixtures();
     let closed_time = Stamp::now();
 
     let mut bad_risk = risk.clone();
@@ -169,6 +172,7 @@ fn test_f011_003_relational_mismatches_fail_verification() {
         prop,
         bad_risk,
         receipt,
+        request,
         exec,
         inferences,
         closed_time,
@@ -182,7 +186,8 @@ fn test_f011_003_relational_mismatches_fail_verification() {
 
 #[test]
 fn test_f011_004_raw_intent_tampering_fails_verification() {
-    let (mut sanitized, prop, risk, receipt, exec, inferences) = setup_end_to_end_fixtures();
+    let (mut sanitized, prop, risk, receipt, request, exec, inferences) =
+        setup_end_to_end_fixtures();
     let closed_time = Stamp::now();
 
     // Tamper original raw intent string without updating raw_intent_digest
@@ -193,6 +198,7 @@ fn test_f011_004_raw_intent_tampering_fails_verification() {
         prop,
         risk,
         receipt,
+        request,
         exec,
         inferences,
         closed_time,
@@ -206,7 +212,8 @@ fn test_f011_004_raw_intent_tampering_fails_verification() {
 
 #[test]
 fn test_f011_004_inference_output_tampering_fails_verification() {
-    let (sanitized, prop, risk, receipt, exec, mut inferences) = setup_end_to_end_fixtures();
+    let (sanitized, prop, risk, receipt, request, exec, mut inferences) =
+        setup_end_to_end_fixtures();
     let closed_time = Stamp::now();
 
     // Tamper raw model output in first inference envelope
@@ -217,6 +224,7 @@ fn test_f011_004_inference_output_tampering_fails_verification() {
         prop,
         risk,
         receipt,
+        request,
         exec,
         inferences,
         closed_time,
@@ -230,7 +238,7 @@ fn test_f011_004_inference_output_tampering_fails_verification() {
 
 #[test]
 fn test_f011_005_zero_inference_records_builds_and_verifies() {
-    let (sanitized, prop, risk, receipt, exec, _) = setup_end_to_end_fixtures();
+    let (sanitized, prop, risk, receipt, request, exec, _) = setup_end_to_end_fixtures();
     let closed_time = Stamp::now();
 
     let package = ServiceEvidencePackage::build(
@@ -238,6 +246,7 @@ fn test_f011_005_zero_inference_records_builds_and_verifies() {
         prop,
         risk,
         receipt,
+        request,
         exec,
         vec![], // inference_count = 0
         closed_time,
@@ -250,7 +259,7 @@ fn test_f011_005_zero_inference_records_builds_and_verifies() {
 
 #[test]
 fn test_f011_005_inference_permutation_fails_package_verification() {
-    let (sanitized, prop, risk, receipt, exec, inferences) = setup_end_to_end_fixtures();
+    let (sanitized, prop, risk, receipt, request, exec, inferences) = setup_end_to_end_fixtures();
     let closed_time = Stamp::now();
 
     let mut package = ServiceEvidencePackage::build(
@@ -258,6 +267,7 @@ fn test_f011_005_inference_permutation_fails_package_verification() {
         prop,
         risk,
         receipt,
+        request,
         exec,
         inferences,
         closed_time,
@@ -277,7 +287,7 @@ fn test_f011_005_inference_permutation_fails_package_verification() {
 
 #[test]
 fn test_f011_007_authority_invariance() {
-    let (sanitized, prop, risk, receipt, exec, inferences) = setup_end_to_end_fixtures();
+    let (sanitized, prop, risk, receipt, request, exec, inferences) = setup_end_to_end_fixtures();
     let closed_time = Stamp::now();
 
     let package = ServiceEvidencePackage::build(
@@ -285,6 +295,7 @@ fn test_f011_007_authority_invariance() {
         prop,
         risk,
         receipt,
+        request,
         exec,
         inferences,
         closed_time,

@@ -3,9 +3,11 @@
 //! The final boundary before external capability invocation.
 //! Invariant: Adapter Capability != Authority (Δ Authority = 0)
 
-use crate::approval::{ApprovalLevel, ApprovalReceipt, ApprovalValidationError};
+use crate::approval::{ApprovalReceipt, ApprovalValidationError};
 use crate::proposal::GovernedActionProposal;
-use crate::risk::RiskEvaluationContext;
+use crate::risk::{RiskEvaluationContext, RiskEvaluator};
+use crate::service::admission::{authorize, AdmissionError};
+use crate::service_contract::ExecutionRequest;
 use std::collections::HashSet;
 use std::sync::Mutex;
 
@@ -14,6 +16,7 @@ pub enum AdapterIsolationError {
     MissingOrInvalidApproval(ApprovalValidationError),
     ProposalMismatch,
     RiskContextMismatch,
+    ExecutionNotAuthorized(String),
     ReplayDetected,
 }
 
@@ -42,36 +45,29 @@ impl ExecutionAdapterGate {
         proposal: &GovernedActionProposal,
         risk_context: &RiskEvaluationContext,
         receipt: &ApprovalReceipt,
+        request: &ExecutionRequest,
     ) -> Result<(), AdapterIsolationError> {
-        // 1. Enforce strict cryptographic binding between Receipt and Proposal
+        // Risk is derived here. A caller cannot supply a lower one.
+        if *risk_context != RiskEvaluator::evaluate_proposal(proposal) {
+            return Err(AdapterIsolationError::RiskContextMismatch);
+        }
         if receipt.proposal_id != proposal.proposal_id {
             return Err(AdapterIsolationError::ProposalMismatch);
         }
-
-        // 2. Enforce strict cryptographic binding between Receipt and Risk Context
-        if receipt.risk_context_id != risk_context.context_id {
-            return Err(AdapterIsolationError::RiskContextMismatch);
-        }
-
-        // 3. Perform inherent cryptographic and temporal validation of the Receipt
-        receipt
-            .validate_integrity()
-            .map_err(AdapterIsolationError::MissingOrInvalidApproval)?;
-
-        // 4. Enforce Scope Boundaries strictly dictated by computed Risk Level
-        let required_level = match risk_context.risk_level {
-            crate::risk::RiskLevel::Low => ApprovalLevel::Peer,
-            crate::risk::RiskLevel::Medium => ApprovalLevel::Operator,
-            crate::risk::RiskLevel::High | crate::risk::RiskLevel::Critical => {
-                ApprovalLevel::Governance
+        authorize(request, proposal, risk_context, receipt).map_err(|error| match error {
+            AdmissionError::InvalidApproval(reason) => {
+                AdapterIsolationError::MissingOrInvalidApproval(reason)
             }
-        };
+            AdmissionError::InsufficientApprovalScope => {
+                AdapterIsolationError::MissingOrInvalidApproval(
+                    ApprovalValidationError::InsufficientApprovalScope,
+                )
+            }
+            AdmissionError::RiskContextMismatch => AdapterIsolationError::RiskContextMismatch,
+            other => AdapterIsolationError::ExecutionNotAuthorized(format!("{other:?}")),
+        })?;
 
-        receipt
-            .verify_scope(required_level)
-            .map_err(AdapterIsolationError::MissingOrInvalidApproval)?;
-
-        // 5. Enforce Anti-Replay Nonce Constraint
+        // Enforce Anti-Replay Nonce Constraint
         let mut cache = self.executed_proposals.lock().unwrap();
         if cache.contains(&proposal.proposal_id) {
             return Err(AdapterIsolationError::ReplayDetected);
