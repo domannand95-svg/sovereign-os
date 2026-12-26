@@ -1,6 +1,6 @@
-use chrono::Utc;
 use serde::Serialize;
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. EVIDENCE GRAPH DOMAIN TYPES & TRAVERSAL CONTRACT
@@ -235,7 +235,7 @@ mod evidence_graph_tests {
                 }
             ],
             "graph_digest": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "created_at": Utc::now().to_rfc3339()
+            "created_at": Stamp::now().to_rfc3339()
         });
 
         assert!(EvidenceGraphValidator::validate(&val).is_err());

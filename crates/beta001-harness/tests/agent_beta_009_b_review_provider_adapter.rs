@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. REVIEW PROVIDER ADAPTER & VERIFIER DOMAIN TYPES
@@ -59,7 +59,7 @@ pub enum ReviewVerificationState {
 pub struct ReviewVerificationObservation {
     pub verification_state: ReviewVerificationState,
     pub observed_state: Option<ProviderReviewState>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,13 +183,13 @@ impl ReviewVerifier for MockReviewVerifier {
             return ReviewVerificationObservation {
                 verification_state: ReviewVerificationState::Absent,
                 observed_state: None,
-                observed_at: Utc::now(),
+                observed_at: Stamp::now(),
             };
         }
         ReviewVerificationObservation {
             verification_state: ReviewVerificationState::Present,
             observed_state: self.state.clone(),
-            observed_at: Utc::now(),
+            observed_at: Stamp::now(),
         }
     }
 }

@@ -1,7 +1,7 @@
 //! ADAM-012-D / 012-E: Execution Receipt Store & Causal Lineage Journal
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use super::dispatcher::{DispatchError, ReservationState};
@@ -17,6 +17,7 @@ pub enum TerminalExecutionStatus {
 #[derive(Debug)]
 pub struct ExecutionReceiptStore {
     reservations: Mutex<HashMap<String, ReservationState>>,
+    used_approvals: Mutex<HashSet<(String, String)>>,
     receipts: Mutex<HashMap<String, StateTransitionReceipt>>,
     current_transition_root: Mutex<String>,
 }
@@ -31,6 +32,7 @@ impl ExecutionReceiptStore {
     pub fn new() -> Self {
         Self {
             reservations: Mutex::new(HashMap::new()),
+            used_approvals: Mutex::new(HashSet::new()),
             receipts: Mutex::new(HashMap::new()),
             current_transition_root: Mutex::new(compute_genesis_transition_root()),
         }
@@ -49,6 +51,10 @@ impl ExecutionReceiptStore {
 
     /// Atomically attempts to reserve dispatch (CLAIMED -> DISPATCH_RESERVED).
     pub fn reserve(&self, execution_id: &str) -> Result<(), DispatchError> {
+        self.reserve_unless(execution_id, false)
+    }
+
+    fn reserve_unless(&self, execution_id: &str, approval_used: bool) -> Result<(), DispatchError> {
         let mut guard = self.reservations.lock().unwrap();
         if let Some(state) = guard.get(execution_id) {
             return match state {
@@ -60,8 +66,27 @@ impl ExecutionReceiptStore {
                 ),
             };
         }
+        if approval_used {
+            return Err(DispatchError::DispatchAlreadyReserved(
+                execution_id.to_string(),
+            ));
+        }
         guard.insert(execution_id.to_string(), ReservationState::DispatchReserved);
         Ok(())
+    }
+
+    /// Reserves dispatch for an approved execution, once for each approval of a proposal.
+    pub fn reserve_authorized(
+        &self,
+        execution_id: &str,
+        proposal_id: &str,
+        receipt_id: &str,
+    ) -> Result<(), DispatchError> {
+        let mut used = self.used_approvals.lock().unwrap();
+        self.reserve_unless(
+            execution_id,
+            !used.insert((proposal_id.to_string(), receipt_id.to_string())),
+        )
     }
 
     /// Commits an immutable terminal transition receipt, advances transition root, and transitions reservation status.

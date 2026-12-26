@@ -7,8 +7,8 @@
 //! 4. Traverses ProposalAdmissionGate -> QuorumGate -> ExecutionAdmissionGate
 //! 5. Dispatches to sandboxed worker and commits state mutation to agent-test/result
 
-use chrono::Utc;
 use reqwest::blocking::Client;
+use sovereign_agent_runtime::clock::Stamp;
 use std::time::Duration;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -208,7 +208,7 @@ fn test_live_ollama_governed_execution() {
                    \"payload_value\": \"42\"}. \
                   Only output valid JSON.";
 
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_live_tester".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_live_ollama_001".to_string()).unwrap(),
@@ -261,6 +261,7 @@ fn test_live_ollama_governed_execution() {
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_quorum_leader".to_string(),
+        intended_caller: "orchestrator_daemon".to_string(),
         approval_level: ApprovalLevel::Peer,
         timestamp: "2026-08-24T03:00:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -278,6 +279,19 @@ fn test_live_ollama_governed_execution() {
         signature: "caller_sig_verified".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = approval_receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let approval_receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature = support_scan::sign(
+        "execution-v1",
+        &(&exec_req, &approval_receipt, &signed_proposal),
+    );
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &approval_receipt)
         .unwrap();
@@ -287,6 +301,7 @@ fn test_live_ollama_governed_execution() {
         prop_res,
         risk_ctx,
         approval_receipt,
+        exec_req,
         exec_res,
         vec![inference_record],
         now,
@@ -320,3 +335,5 @@ fn test_live_ollama_governed_execution() {
     assert_eq!(tree.revision(), 1);
     assert!(tree.get(b"agent-test/result").is_some());
 }
+
+mod support_scan;

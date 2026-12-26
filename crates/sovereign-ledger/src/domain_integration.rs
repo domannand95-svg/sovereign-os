@@ -11,8 +11,10 @@
 //!     -> StateVector
 //! ```
 //!
-//! The mapper is invoked exactly once. Rollback relies only on the mapped
-//! coordinate and the `SlotReceipt` returned during application.
+//! Building one `LedgerStateTransition` from an event invokes the mapper exactly
+//! once. Rollback relies only on the mapped coordinate and the `SlotReceipt`
+//! returned during application. This is not a promise of one call per record:
+//! recovery can map the same record again. See [`LedgerEventMapper`].
 
 use crate::record::EventRecord;
 use sovereign_core_asm::state::{
@@ -54,6 +56,70 @@ impl<'a> MappedLedgerWrite<'a> {
 /// Implementations own all ledger-domain mapping policy. The deterministic
 /// core remains unaware of event types, log sequence numbers, and ledger
 /// encoding rules.
+///
+/// # Enforced by the compiler
+///
+/// The `'payload` lifetime limits what safe code can do with borrowed bytes:
+///
+/// - An implementation cannot keep the borrowed payload for later calls. It can
+///   keep an owned copy.
+/// - It can return the payload, part of it, or other bytes that live long
+///   enough, such as static data.
+/// - It cannot return a borrow of a local buffer, or of a buffer that is
+///   borrowed only through `&self`.
+///
+/// These limits do not restrict how much memory an implementation uses.
+///
+/// # Duties the compiler does not enforce
+///
+/// The rest of this contract applies to every implementation, including those
+/// outside this repository. Neither the compiler nor the ledger checks it.
+///
+/// ## Repeated calls
+///
+/// The same mapper may see the same record more than once during one
+/// restoration, with no reset between passes. The number of calls is not part
+/// of this contract.
+///
+/// ## Replay consistency
+///
+/// Two records are equivalent if they have the same `lsn`, `event_type` and
+/// `payload`. Under the same mapping policy, equivalent records must map to
+/// equivalent outcomes: the same coordinate and payload bytes, or an equivalent
+/// error. This applies to repeated calls, to every recovery pass, and to a live
+/// event compared with its later replay.
+///
+/// - The outcome must not depend on earlier calls, on which pass is running, or
+///   on inputs that can change, such as a clock, randomness or external
+///   configuration.
+/// - The outcome must not depend on the supplied `checksum` field. Live
+///   submission maps an event before it is encoded, with a `checksum` of zero.
+///   Replay supplies the stored, validated value. A deterministic calculation
+///   from `lsn`, `event_type` and `payload` is allowed.
+/// - Events must be replayed under a policy that agrees with the one used when
+///   they were submitted.
+///
+/// Counters, caches and instrumentation are allowed if they never change an
+/// outcome.
+///
+/// ## Memory accounting
+///
+/// The caller must account for all memory that the mapper allocates, keeps,
+/// shares or places in `Error`. No ledger budget includes it, and the ledger
+/// cannot limit it. It can be live at the same time as the ledger's own storage:
+///
+/// - [`initialize_from_snapshot_or_replay`](crate::initialize_from_snapshot_or_replay)
+///   holds one loaded segment during each call. While it checks a snapshot
+///   against the ledger, it also holds the snapshot payloads it has not yet
+///   released.
+/// - A [`ReplayIterator`](crate::ReplayIterator) from a public constructor that
+///   lists segments also keeps the path of every segment it listed.
+///
+/// ## Before production use
+///
+/// Review a mapper's storage and its replay consistency before first using it in
+/// production. The storage review must cover retained memory, temporary
+/// allocations and the contents of `Error`.
 pub trait LedgerEventMapper {
     /// Error returned when a ledger event cannot be mapped.
     type Error;
