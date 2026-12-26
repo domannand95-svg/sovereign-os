@@ -26,6 +26,11 @@ pub enum LedgerError {
     /// A canonical record was published, but its directory durability could not be proven.
     CommitAmbiguous,
     LsnOverflow,
+    /// The trusted history holds commitments for whole records that the segments do not have.
+    ///
+    /// Reported at startup. It means loss or rollback, or a writer that is still running, and
+    /// never crash residue: a record is made durable before its commitment is written.
+    CommittedHistoryMissing,
 }
 
 impl fmt::Display for LedgerError {
@@ -49,6 +54,9 @@ impl fmt::Display for LedgerError {
                 f.write_str("ledger commit outcome is ambiguous; restart required")
             }
             LedgerError::LsnOverflow => f.write_str("ledger LSN overflow"),
+            LedgerError::CommittedHistoryMissing => {
+                f.write_str("committed ledger records are missing; possible rollback")
+            }
         }
     }
 }

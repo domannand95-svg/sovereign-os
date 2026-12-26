@@ -118,9 +118,11 @@ impl LedgerAppendEngine {
             |stage| {
                 observer(match stage {
                     AtomicPublishStage::PendingSynced => AppendCommitStage::PendingSynced,
-                    AtomicPublishStage::Published => {
-                        // Publish the independently stored commitment before signaling
-                        // logical publication. A crash in the gap requires reconciliation.
+                    AtomicPublishStage::Published => return,
+                    AtomicPublishStage::Durable => {
+                        // The record is durable, so its commitment can never outlive it. A crash
+                        // before the commitment leaves an unacknowledged record, which
+                        // `set_aside_unacknowledged_record` resolves.
                         witnessed =
                             crate::witness::commit(&self.config, assigned_lsn, &encoded).is_ok();
                         if !witnessed {
@@ -128,7 +130,6 @@ impl LedgerAppendEngine {
                         }
                         AppendCommitStage::Published
                     }
-                    AtomicPublishStage::Durable => return,
                 });
             },
         )?;

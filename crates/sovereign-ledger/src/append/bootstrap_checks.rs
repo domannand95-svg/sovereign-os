@@ -9,7 +9,9 @@ use crate::scan::Observation;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
-use LedgerError::{InvalidChecksum, LsnSequenceGap, SegmentCorrupted, SegmentResourceRefused};
+use LedgerError::{
+    CommittedHistoryMissing, InvalidChecksum, SegmentCorrupted, SegmentResourceRefused,
+};
 
 const HISTORY: &str = "records.trusted-history";
 
@@ -67,7 +69,7 @@ fn os5_append_v01_refusal_at_the_final_count_keeps_the_empty_segment() {
     ledger.history(2);
     let (before, result, after) = startup(&ledger);
     assert_empty_final(&before);
-    assert_eq!(result.err(), Some(LsnSequenceGap));
+    assert_eq!(result.err(), Some(CommittedHistoryMissing));
     assert_eq!(after, before);
 }
 
@@ -139,7 +141,7 @@ fn os5_append_v05a_folder_is_created_before_a_later_refusal() {
     let (before, result, after) = startup(&ledger);
     assert_eq!(names(&before), [HISTORY]);
     assert_eq!(before[HISTORY].as_ref().unwrap().len(), 32);
-    assert_eq!(result.err(), Some(LsnSequenceGap));
+    assert_eq!(result.err(), Some(CommittedHistoryMissing));
     let mut expected = before;
     expected.insert("records".into(), None);
     assert_eq!(after, expected);
@@ -160,7 +162,7 @@ fn os5_append_v05b_stale_pending_file_is_removed_before_a_later_refusal() {
         ["records", HISTORY, pending.as_str(), SEGMENT_0]
     );
     assert_eq!(before[HISTORY].as_ref().unwrap().len(), 64);
-    assert_eq!(result.err(), Some(LsnSequenceGap));
+    assert_eq!(result.err(), Some(CommittedHistoryMissing));
     let mut expected = before;
     expected.remove(&pending);
     assert_eq!(after, expected);

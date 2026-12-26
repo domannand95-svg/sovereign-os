@@ -25,16 +25,32 @@ fn witness(config: &LedgerConfig) -> Result<PathBuf, LedgerError> {
     }
 }
 
+fn size(config: &LedgerConfig) -> Result<u64, LedgerError> {
+    match witness(config)?.metadata() {
+        Ok(m) => Ok(m.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        _ => Err(LedgerError::SegmentCorrupted),
+    }
+}
+
 pub(crate) fn require_count(config: &LedgerConfig, count: u64) -> Result<(), LedgerError> {
-    let bytes = match witness(config)?.metadata() {
-        Ok(m) => m.len(),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        _ => return Err(LedgerError::SegmentCorrupted),
-    };
-    if Some(bytes) != count.checked_mul(32) {
+    if Some(size(config)?) != count.checked_mul(32) {
         return Err(LedgerError::LsnSequenceGap);
     }
     Ok(())
+}
+
+/// Like `require_count`, for a complete scan at startup, where a longer history means that
+/// committed records are gone.
+pub(crate) fn require_all_present(config: &LedgerConfig, count: u64) -> Result<(), LedgerError> {
+    let bytes = size(config)?;
+    match count.checked_mul(32) {
+        Some(expected) if bytes == expected => Ok(()),
+        Some(expected) if bytes > expected && bytes % 32 == 0 => {
+            Err(LedgerError::CommittedHistoryMissing)
+        }
+        _ => Err(LedgerError::LsnSequenceGap),
+    }
 }
 
 pub(crate) fn commit(config: &LedgerConfig, lsn: Lsn, record: &[u8]) -> Result<(), LedgerError> {

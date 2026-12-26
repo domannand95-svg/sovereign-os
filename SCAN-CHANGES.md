@@ -20,6 +20,17 @@ Review and migrate on disposable copies. Do not start against production storage
   Retain both files and stop on a mismatch. Do not discard proof or initialize
   from a shortened directory. The observer's Published event now follows witness
   sync. The crash test does not simulate power loss between these operations.
+- A record is made durable before its commitment is written, so a commitment never
+  outlives its record. Two mismatches have a defined response:
+  - `CommittedHistoryMissing` at startup: committed records are gone, which can mean a
+    rollback. Stop every writer and restore the original segment files, which are
+    checked against the history. Never shorten the history.
+  - One surplus final segment, reported as `SegmentCorrupted`: an append stopped before
+    its commitment and was never acknowledged. With every writer stopped, an operator
+    may call `set_aside_unacknowledged_record`. It verifies all earlier records first
+    and moves the file beside the trusted history as evidence.
+  - Neither runs automatically. The guarantee still depends on the segment writer being
+    unable to change the folder that holds the trusted history.
 - Snapshot reads enforce a 64 MiB envelope and a 128 MiB aggregate payload
   budget. A candidate state must agree with replay through its LSN. This trades
   restart speed for verification. Segment reads obey the configured limit.
@@ -37,8 +48,12 @@ Never deploy test keys. This prototype uses one trusted signer per role.
 Signing input is the ASCII domain, one zero byte, then compact serde_json bytes
 in Rust declaration order. Clear the signature field of the object being signed.
 
-- `approval-v1` signs the receipt with RFC 3339 issue and expiry times.
+- `approval-v1` signs the receipt with RFC 3339 issue and expiry times. The receipt
+  names its `intended_caller`; receipts without one are not readable.
 - `execution-v1` signs the tuple of request, signed receipt and admitted proposal.
+  The caller must be the receipt's intended caller, and the user must be the one who
+  made the proposal. Whoever holds the execution key vouches for the caller, user and
+  session, so that key must belong to a component that has authenticated them.
 - `replication-v1` signs the tuple of cluster, sequence tick and lowercase BLAKE3
   payload digest. Use StateReplicator::signed_commit for transmission. Legacy
   unsigned frames no longer commit. The handshake provides protocol information

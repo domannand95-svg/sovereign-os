@@ -36,7 +36,7 @@ pub fn discover_ledger_tail(config: &LedgerConfig) -> Result<TailDiscovery, Ledg
 
     let committed =
         u64::try_from(records_validated).map_err(|_| LedgerError::SegmentResourceRefused)?;
-    crate::witness::require_count(config, committed)?;
+    crate::witness::require_all_present(config, committed)?;
     Ok(TailDiscovery {
         tail_lsn,
         segments_scanned,

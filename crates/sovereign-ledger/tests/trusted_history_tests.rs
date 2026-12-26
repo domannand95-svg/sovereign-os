@@ -5,8 +5,9 @@
 use sovereign_core_asm::state::{StateCoordinate, StateVector};
 use sovereign_ledger::domain_integration::{LedgerEventMapper, MappedLedgerWrite};
 use sovereign_ledger::{
-    initialize_from_snapshot_or_replay, write_snapshot_with_root, EventRecord, EventType,
-    LedgerAppendEngine, LedgerConfig, LedgerError, Lsn, RestorationError,
+    initialize_from_snapshot_or_replay, set_aside_unacknowledged_record, write_snapshot_with_root,
+    AppendCommitStage, EventRecord, EventType, LedgerAppendEngine, LedgerConfig, LedgerError, Lsn,
+    RestorationError,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -84,7 +85,7 @@ impl Ledger {
         let before = self.files();
         assert_eq!(
             LedgerAppendEngine::bootstrap(self.config.clone()).err(),
-            Some(reason.clone())
+            Some(reason)
         );
         assert_eq!(
             initialize_from_snapshot_or_replay(&self.config, Mapper).err(),
@@ -211,22 +212,22 @@ fn accepted_snapshots_equal_replay_of_their_prefix() {
 // ---- #3: lost suffixes
 
 #[test]
-fn erased_final_segment_is_refused_and_kept_as_evidence() {
+fn erased_final_segment_is_reported_as_rollback_and_kept() {
     let ledger = Ledger::new(THREE);
     fs::write(ledger.segment(2), b"").unwrap();
     // The empty file is evidence, not crash residue, so it must survive the refusal.
-    ledger.refused(LedgerError::LsnSequenceGap);
+    ledger.refused(LedgerError::CommittedHistoryMissing);
     assert!(ledger.segment(2).exists());
 }
 
 #[test]
-fn removed_suffixes_are_refused_and_their_numbers_cannot_be_reused() {
+fn removed_suffixes_are_reported_as_rollback_and_cannot_be_reused() {
     for keep in 0..3 {
         let ledger = Ledger::new(THREE);
         for lsn in keep..3 {
             fs::remove_file(ledger.segment(lsn)).unwrap();
         }
-        ledger.refused(LedgerError::LsnSequenceGap);
+        ledger.refused(LedgerError::CommittedHistoryMissing);
         // Not even a forged replacement can take the freed numbers.
         ledger.forge(keep, EventType::RegistryMutation, b"reused");
         ledger.refused(LedgerError::SegmentCorrupted);
@@ -257,4 +258,95 @@ fn crash_residue_is_removed_only_when_nothing_committed_is_missing() {
     assert!(LedgerAppendEngine::bootstrap(ledger.config.clone()).is_ok());
     assert!(!ledger.segment(3).exists());
     assert_eq!(ledger.restored(), state(THREE));
+}
+
+#[test]
+fn restoring_the_original_segments_is_the_recovery_from_rollback() {
+    let ledger = Ledger::new(THREE);
+    let lost = fs::read(ledger.segment(2)).unwrap();
+    fs::remove_file(ledger.segment(2)).unwrap();
+    ledger.refused(LedgerError::CommittedHistoryMissing);
+    for lsn in 0..4 {
+        assert!(set_aside_unacknowledged_record(&ledger.config, Lsn(lsn)).is_err());
+    }
+    ledger.refused(LedgerError::CommittedHistoryMissing);
+    fs::write(ledger.segment(2), lost).unwrap();
+    assert_eq!(ledger.restored(), state(THREE));
+}
+
+/// An append that stopped after its record was durable and before its commitment.
+fn interrupted() -> (Ledger, Vec<u8>) {
+    let ledger = Ledger::new(THREE);
+    ledger.forge(3, EventType::RegistryMutation, b"never acknowledged");
+    let bytes = fs::read(ledger.segment(3)).unwrap();
+    (ledger, bytes)
+}
+
+#[test]
+fn an_unacknowledged_record_is_set_aside_only_on_request() {
+    let (ledger, bytes) = interrupted();
+    ledger.refused(LedgerError::SegmentCorrupted);
+    let kept = set_aside_unacknowledged_record(&ledger.config, Lsn(3)).unwrap();
+    assert_eq!(fs::read(&kept).unwrap(), bytes);
+    assert_eq!(kept.parent(), ledger.history().parent());
+    assert_eq!(ledger.restored(), state(THREE));
+    let mut engine = LedgerAppendEngine::bootstrap(ledger.config.clone()).unwrap();
+    assert_eq!(
+        engine.append(EventType::RegistryMutation, b"next"),
+        Ok(Lsn(3))
+    );
+    // A second interruption at a later time never replaces the first file.
+    ledger.forge(4, EventType::RegistryMutation, b"again");
+    set_aside_unacknowledged_record(&ledger.config, Lsn(4)).unwrap();
+    assert_eq!(fs::read(&kept).unwrap(), bytes);
+}
+
+#[test]
+fn setting_aside_refuses_anything_else_and_changes_nothing() {
+    let unchanged = |ledger: &Ledger, lsn: u64| {
+        let before = ledger.files();
+        assert!(set_aside_unacknowledged_record(&ledger.config, Lsn(lsn)).is_err());
+        assert_eq!(ledger.files(), before);
+    };
+    let healthy = Ledger::new(THREE);
+    for lsn in 0..5 {
+        unchanged(&healthy, lsn);
+    }
+    let (ledger, bytes) = interrupted();
+    for lsn in [0, 1, 2, 4] {
+        unchanged(&ledger, lsn);
+    }
+    // More than one surplus segment is not what an interrupted append leaves.
+    fs::write(ledger.segment(4), &bytes).unwrap();
+    unchanged(&ledger, 3);
+    fs::remove_file(ledger.segment(4)).unwrap();
+    // Nor is a changed or missing committed record.
+    let original = fs::read(ledger.segment(1)).unwrap();
+    ledger.forge(1, EventType::RegistryMutation, b"forged");
+    unchanged(&ledger, 3);
+    fs::remove_file(ledger.segment(1)).unwrap();
+    unchanged(&ledger, 3);
+    fs::write(ledger.segment(1), original).unwrap();
+    assert!(set_aside_unacknowledged_record(&ledger.config, Lsn(3)).is_ok());
+}
+
+#[test]
+fn the_commitment_exists_before_publication_is_reported() {
+    let ledger = Ledger::new(&THREE[..1]);
+    let mut engine = LedgerAppendEngine::bootstrap(ledger.config.clone()).unwrap();
+    let mut seen = Vec::new();
+    engine
+        .append_observed(EventType::RegistryMutation, b"beta", |stage| {
+            let size = fs::metadata(ledger.history()).unwrap().len();
+            seen.push((stage, ledger.segment(1).exists(), size));
+        })
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            (AppendCommitStage::PendingSynced, false, 32),
+            (AppendCommitStage::Published, true, 64),
+            (AppendCommitStage::Durable, true, 64),
+        ]
+    );
 }

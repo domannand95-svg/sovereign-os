@@ -7,7 +7,8 @@ use super::*;
 use crate::{discover_ledger_tail, EventType, TailDiscovery};
 use std::cell::{Cell, RefCell};
 use LedgerError::{
-    InvalidChecksum, LsnSequenceGap, SegmentCorrupted, SegmentResourceRefused, UnsupportedVersion,
+    CommittedHistoryMissing, InvalidChecksum, LsnSequenceGap, SegmentCorrupted,
+    SegmentResourceRefused, UnsupportedVersion,
 };
 
 type Hook = Box<dyn FnMut(Observation, &Path) -> Option<io::Result<EntryKind>>>;
@@ -193,7 +194,7 @@ fn listed_tail(config: &LedgerConfig) -> Result<TailDiscovery, LedgerError> {
             records_validated += record_count;
         }
     }
-    crate::witness::require_count(config, records_validated as u64)?;
+    crate::witness::require_all_present(config, records_validated as u64)?;
     Ok(TailDiscovery {
         tail_lsn,
         segments_scanned: segments.len(),
@@ -245,8 +246,8 @@ fn os5_c1_v01_valid_ledgers_match_the_listed_tail() {
 fn os5_c1_v01_missing_root_still_checks_history() {
     let ledger = Ledger::dense("v01-history", 1);
     fs::remove_dir_all(&ledger.config.storage_root).unwrap();
-    assert_eq!(ledger.tail(), Err(LsnSequenceGap));
-    assert_eq!(listed_tail(&ledger.config), Err(LsnSequenceGap));
+    assert_eq!(ledger.tail(), Err(CommittedHistoryMissing));
+    assert_eq!(listed_tail(&ledger.config), Err(CommittedHistoryMissing));
     fs::write(ledger.history_path(), b"").unwrap();
     assert_eq!(ledger.tail(), found(None, 0, 0));
 }
@@ -332,7 +333,7 @@ fn os5_c1_v02_refusals_that_do_not_change() {
     history.history(2);
     check(&history, SegmentCorrupted);
     history.history(4);
-    check(&history, LsnSequenceGap);
+    check(&history, CommittedHistoryMissing);
     fs::remove_file(history.history_path()).unwrap();
     check(&history, SegmentCorrupted);
     fs::create_dir(history.history_path()).unwrap();
@@ -559,7 +560,7 @@ mod links {
         let last = Ledger::dense("v02-link-last", 3);
         fs::remove_file(last.path(2)).unwrap();
         symlink("gone", last.path(2)).unwrap();
-        check(&last, LsnSequenceGap);
+        check(&last, CommittedHistoryMissing);
         let linked = overlap("v02-link-overlap");
         fs::write(linked.dir.join("elsewhere"), record(2, b"event")).unwrap();
         symlink(linked.dir.join("elsewhere"), linked.path(2)).unwrap();
