@@ -78,6 +78,9 @@ fn require_one_record(config: &LedgerConfig, path: &Path, lsn: Lsn) -> Result<()
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(corrupted)?;
+    if bytes.len() as u64 > limit {
+        return Err(LedgerError::SegmentCorrupted);
+    }
     let record = EventRecord::decode(&bytes)?;
     if record.lsn != lsn || record.payload.len() + overhead != bytes.len() {
         return Err(LedgerError::SegmentCorrupted);

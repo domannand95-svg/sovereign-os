@@ -189,7 +189,8 @@ pub(crate) fn govern(req: &ProposalRequest) -> (GovernedActionProposal, RiskEval
     let digest = framed_digest(parts);
     let proposal = GovernedActionProposal {
         schema_version: "v1.0.0".to_string(),
-        proposal_id: format!("prop_{}", &digest[..24]),
+        // The approver signs this identifier, so it carries the whole digest.
+        proposal_id: format!("prop_{digest}"),
         proposer_identity: req.user_id.as_str().to_string(),
         source_evidence_references: req
             .source_evidence_references

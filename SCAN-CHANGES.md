@@ -30,9 +30,11 @@ Review and migrate on disposable copies. Do not start against production storage
     its commitment and was never acknowledged. With every writer stopped, an operator
     may call `set_aside_unacknowledged_record`. It verifies all earlier records first
     and moves the file beside the trusted history as evidence.
-  - A history whose length is not a multiple of 32 bytes: a commitment was cut short.
-    Stop every writer and copy both files. Remove only the partial last entry, never a
-    whole one, then set aside the surplus record as above.
+  - A history whose length is not a multiple of 32 bytes: a commitment was cut short, or
+    the history is a damaged copy. Stop every writer, keep copies, and restore the
+    history from a backup if any record after its last whole entry was acknowledged.
+    Only for a cut-short append, remove the partial last entry, never a whole one, then
+    set aside the surplus record as above.
   - Nothing here runs automatically. The guarantee still depends on the segment writer being
     unable to change the folder that holds the trusted history.
 - Snapshot reads enforce a 64 MiB envelope and a 128 MiB aggregate payload
@@ -58,9 +60,12 @@ in Rust declaration order. Clear the signature field of the object being signed.
 - `execution-v1` signs the tuple of request, signed receipt and admitted proposal.
   The caller must be the receipt's intended caller, and the user and session must be
   those that made the proposal. Evidence packages carry this signed request, and the
-  dispatcher and adapter check it again with a risk level they derive themselves. One
-  approval dispatches once. Used approvals are held in memory only. Whoever holds the execution key vouches for the caller, user and
-  session, so that key must belong to a component that has authenticated them.
+  dispatcher checks it again against the original proposal request. The simpler adapter
+  gate repeats the signature, caller, user and risk checks, but trusts its caller for
+  the proposal text and does not check the session. One approval dispatches once. Used
+  approvals are held in memory only.
+- Whoever holds the execution key vouches for the caller, user and session, so that key
+  must belong to a component that has authenticated them.
 - `replication-v1` signs the tuple of cluster, sequence tick and lowercase BLAKE3
   payload digest. Use StateReplicator::signed_commit for transmission. Legacy
   unsigned frames no longer commit. The handshake provides protocol information

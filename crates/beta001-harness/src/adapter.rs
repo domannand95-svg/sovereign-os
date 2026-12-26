@@ -40,6 +40,9 @@ impl ExecutionAdapterGate {
     }
 
     /// Evaluates the complete authorization package before yielding to an external capability.
+    ///
+    /// The caller must supply the proposal that was admitted. This gate cannot check its text
+    /// against the approved identifier, or its session. The dispatcher checks both.
     pub fn verify_execution_readiness(
         &self,
         proposal: &GovernedActionProposal,

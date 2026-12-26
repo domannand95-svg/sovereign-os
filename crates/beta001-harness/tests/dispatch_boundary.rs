@@ -325,8 +325,8 @@ fn a_made_up_execution_claim_is_not_dispatched() {
             p.execution_request.session_id = SessionId::new("ses_other_1".to_string()).unwrap();
             sign_request(p);
         }),
-        ("lower risk", |p| {
-            p.risk_context.evaluator_identity.push('x')
+        ("other risk", |p| {
+            p.risk_context.risk_level = beta001_harness::risk::RiskLevel::Medium
         }),
         ("other time", |p| {
             p.execution_response.timestamp =
