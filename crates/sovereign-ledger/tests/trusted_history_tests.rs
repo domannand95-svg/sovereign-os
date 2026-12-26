@@ -290,15 +290,14 @@ fn an_unacknowledged_record_is_set_aside_only_on_request() {
     assert_eq!(fs::read(&kept).unwrap(), bytes);
     assert_eq!(kept.parent(), ledger.history().parent());
     assert_eq!(ledger.restored(), state(THREE));
-    let mut engine = LedgerAppendEngine::bootstrap(ledger.config.clone()).unwrap();
-    assert_eq!(
-        engine.append(EventType::RegistryMutation, b"next"),
-        Ok(Lsn(3))
-    );
-    // A second interruption at a later time never replaces the first file.
-    ledger.forge(4, EventType::RegistryMutation, b"again");
-    set_aside_unacknowledged_record(&ledger.config, Lsn(4)).unwrap();
+    // A second interruption at the same number never replaces the first file.
+    ledger.forge(3, EventType::RegistryMutation, b"again");
+    let second = set_aside_unacknowledged_record(&ledger.config, Lsn(3)).unwrap();
+    assert_ne!(second, kept);
     assert_eq!(fs::read(&kept).unwrap(), bytes);
+    let mut engine = LedgerAppendEngine::bootstrap(ledger.config.clone()).unwrap();
+    let next = engine.append(EventType::RegistryMutation, b"next");
+    assert_eq!(next, Ok(Lsn(3)));
 }
 
 #[test]

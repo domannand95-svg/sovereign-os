@@ -243,6 +243,25 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_directory_sync_leaves_no_commitment_without_its_record() {
+        let config = test_config("failed_sync");
+        let mut engine = LedgerAppendEngine::bootstrap(config.clone()).unwrap();
+        engine.append(EventType::KernelDirective, b"first").unwrap();
+        crate::segment::FAIL_NEXT_SYNC.set(true);
+        assert_eq!(
+            engine.append(EventType::KernelDirective, b"second"),
+            Err(LedgerError::CommitAmbiguous)
+        );
+        // Nothing is left behind, so the ledger restarts and the number is free again.
+        let mut restarted = LedgerAppendEngine::bootstrap(config.clone()).unwrap();
+        assert_eq!(
+            restarted.append(EventType::KernelDirective, b"second"),
+            Ok(Lsn(1))
+        );
+        let _ = fs::remove_dir_all(&config.storage_root);
+    }
+
+    #[test]
     fn automatic_segment_rotation_boundary() {
         let config = test_config("rotation");
         let mut engine = LedgerAppendEngine::bootstrap(config.clone()).unwrap();
