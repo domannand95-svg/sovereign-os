@@ -65,7 +65,8 @@ impl<'a> BoundedInput<'a> {
 /// Read a payload whose length was declared by a peer, reserving memory only as bytes arrive.
 ///
 /// After the first 64 KiB the buffer at most doubles what has been received, and it never
-/// exceeds `length`.
+/// exceeds `length`. While it grows, the old and new buffers can both be live, so the peak is
+/// up to twice `length`.
 pub(crate) fn read_payload(mut reader: impl Read, length: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     while bytes.len() < length {

@@ -283,6 +283,22 @@ fn allocation_never_exceeds_the_payload_and_its_slots() {
 }
 
 #[test]
+fn reading_a_payload_holds_at_most_twice_its_size() {
+    // Just past a doubling is the worst case: old and new buffers are briefly both live.
+    for size in [1, 64 * 1024 + 1, 4 * 1024 * 1024, 4 * 1024 * 1024 + 1] {
+        let mut sent = Vec::new();
+        WireFrame::new(WireMessageType::CommitFrame, 1, vec![3; size])
+            .write_to(&mut sent)
+            .unwrap();
+        let (read, largest, peak) =
+            measured(|| WireFrame::read_from(sent.as_slice(), DEFAULT_MAX_WIRE_PAYLOAD_BYTES));
+        assert_eq!(read.unwrap().payload.len(), size);
+        assert!(largest <= size.max(64), "requested {largest} for {size}");
+        assert!(peak <= 2 * size.max(64), "{peak} live for {size}");
+    }
+}
+
+#[test]
 fn valid_frames_are_unchanged_and_large_payloads_still_read() {
     let payload = commit(vec![StateMutation::put(
         b"k".to_vec(),
