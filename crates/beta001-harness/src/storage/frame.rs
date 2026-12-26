@@ -2,6 +2,7 @@
 //!
 //! Enforces fixed-width, big-endian binary layouts with domain-separated BLAKE3 hashing.
 
+use crate::bounded_input::{read_payload, BoundedInput, InputError};
 use crate::service_contract::{ExecutionId, Sha256Digest};
 use crate::state::StateMutation;
 use std::io::{Read, Write};
@@ -48,6 +49,15 @@ impl std::fmt::Display for FrameError {
 }
 
 impl std::error::Error for FrameError {}
+
+impl From<InputError> for FrameError {
+    fn from(error: InputError) -> Self {
+        match error {
+            InputError::Truncated => Self::IoError("failed to fill whole buffer".into()),
+            InputError::Malformed(reason) => Self::MalformedPayload(reason.into()),
+        }
+    }
+}
 
 /// Semantic payload recording complete execution, lineage, and mutation deltas.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,76 +128,49 @@ impl CommitRecordPayload {
     }
 
     /// Deserializes payload from canonical binary format.
-    pub fn decode_canonical(mut reader: impl Read) -> Result<Self, FrameError> {
-        fn read_u32(r: &mut impl Read) -> Result<u32, FrameError> {
-            let mut buf = [0u8; 4];
-            r.read_exact(&mut buf)
-                .map_err(|e| FrameError::IoError(e.to_string()))?;
-            Ok(u32::from_be_bytes(buf))
+    ///
+    /// Bytes after the last mutation are ignored. Beyond copies of the input, this requests one
+    /// table of exactly `count` mutations, and only when the input can hold that many.
+    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, FrameError> {
+        const MAX_MUTATIONS: usize = 65_536;
+        const SMALLEST_MUTATION: usize = 5; // an empty key's length and the operation byte
+
+        fn malformed(error: impl std::fmt::Display) -> FrameError {
+            FrameError::MalformedPayload(error.to_string())
         }
 
-        fn read_u64(r: &mut impl Read) -> Result<u64, FrameError> {
-            let mut buf = [0u8; 8];
-            r.read_exact(&mut buf)
-                .map_err(|e| FrameError::IoError(e.to_string()))?;
-            Ok(u64::from_be_bytes(buf))
+        fn string(input: &mut BoundedInput<'_>) -> Result<String, FrameError> {
+            std::str::from_utf8(input.field()?)
+                .map(str::to_owned)
+                .map_err(malformed)
         }
 
-        fn read_string(r: &mut impl Read) -> Result<String, FrameError> {
-            let len = read_u32(r)? as usize;
-            let buf = bounded_bytes(r, len)?;
-            String::from_utf8(buf).map_err(|e| FrameError::MalformedPayload(e.to_string()))
-        }
+        let mut input = BoundedInput::new(bytes);
+        let execution_id = ExecutionId::new(string(&mut input)?).map_err(malformed)?;
+        let package_digest = Sha256Digest::new(string(&mut input)?).map_err(malformed)?;
+        let pre_revision = input.u64()?;
+        let post_revision = input.u64()?;
+        let pre_state_root = string(&mut input)?;
+        let post_state_root = string(&mut input)?;
+        let prior_transition_root = string(&mut input)?;
+        let transition_root = string(&mut input)?;
 
-        let exec_str = read_string(&mut reader)?;
-        let exec_id =
-            ExecutionId::new(exec_str).map_err(|e| FrameError::MalformedPayload(e.to_string()))?;
-
-        let pkg_str = read_string(&mut reader)?;
-        let pkg_digest =
-            Sha256Digest::new(pkg_str).map_err(|e| FrameError::MalformedPayload(e.to_string()))?;
-
-        let pre_rev = read_u64(&mut reader)?;
-        let post_rev = read_u64(&mut reader)?;
-
-        let pre_state_root = read_string(&mut reader)?;
-        let post_state_root = read_string(&mut reader)?;
-        let prior_transition_root = read_string(&mut reader)?;
-        let transition_root = read_string(&mut reader)?;
-
-        let mutation_count = read_u32(&mut reader)? as usize;
-        if mutation_count > 65536 {
-            return Err(FrameError::MalformedPayload("Mutation count limit".into()));
-        }
-        let mut mutations = Vec::new();
-
-        for _ in 0..mutation_count {
-            let k_len = read_u32(&mut reader)? as usize;
-            let k_buf = bounded_bytes(&mut reader, k_len)?;
-            let mut op_byte = [0u8; 1];
-            reader
-                .read_exact(&mut op_byte)
-                .map_err(|e| FrameError::IoError(e.to_string()))?;
-
-            if op_byte[0] == 1 {
-                let v_len = read_u32(&mut reader)? as usize;
-                let v_buf = bounded_bytes(&mut reader, v_len)?;
-                mutations.push(StateMutation::put(k_buf, v_buf));
-            } else if op_byte[0] == 0 {
-                mutations.push(StateMutation::delete(k_buf));
-            } else {
-                return Err(FrameError::MalformedPayload(format!(
-                    "Invalid op byte: {}",
-                    op_byte[0]
-                )));
-            }
+        let count = input.count(MAX_MUTATIONS, SMALLEST_MUTATION)?;
+        let mut mutations = Vec::with_capacity(count);
+        for _ in 0..count {
+            let key = input.field()?;
+            mutations.push(match input.fixed::<1>()? {
+                [1] => StateMutation::put(key, input.field()?),
+                [0] => StateMutation::delete(key),
+                [other] => return Err(malformed(format_args!("Invalid op byte: {other}"))),
+            });
         }
 
         Ok(Self {
-            execution_id: exec_id,
-            package_digest: pkg_digest,
-            pre_revision: pre_rev,
-            post_revision: post_rev,
+            execution_id,
+            package_digest,
+            pre_revision,
+            post_revision,
             pre_state_root,
             post_state_root,
             prior_transition_root,
@@ -299,9 +282,7 @@ impl CommitLogFrame {
             });
         }
 
-        let mut payload_bytes = vec![0u8; payload_len as usize];
-        reader
-            .read_exact(&mut payload_bytes)
+        let payload_bytes = read_payload(&mut reader, payload_len as usize)
             .map_err(|e| FrameError::IoError(e.to_string()))?;
 
         let mut checksum = [0u8; 32];
@@ -325,26 +306,4 @@ impl CommitLogFrame {
             checksum,
         })
     }
-}
-
-fn bounded_bytes(reader: &mut impl Read, size: usize) -> Result<Vec<u8>, FrameError> {
-    if size > 16 * 1024 * 1024 {
-        return Err(FrameError::MalformedPayload("Field too large".into()));
-    }
-    let mut bytes = Vec::new();
-    reader
-        .take(size as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| FrameError::IoError(e.to_string()))?;
-    if bytes.len() != size {
-        return Err(FrameError::MalformedPayload("Incomplete field".into()));
-    }
-    Ok(bytes)
-}
-
-#[test]
-fn field_length_is_bounded_and_short_reads_fail() {
-    assert!(bounded_bytes(&mut &b"abc"[..], 4).is_err());
-    assert!(bounded_bytes(&mut &b""[..], u32::MAX as usize).is_err());
-    assert_eq!(bounded_bytes(&mut &b"abc"[..], 3).unwrap(), b"abc");
 }

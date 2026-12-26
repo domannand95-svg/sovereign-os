@@ -3,7 +3,7 @@
 //! Enforces cluster domain verification, protocol version alignment,
 //! and initial frontier exchange prior to state stream replication.
 
-use std::io::Read;
+use crate::bounded_input::{BoundedInput, InputError};
 
 pub const HANDSHAKE_PROTOCOL_VERSION_V1: u16 = 1;
 
@@ -42,6 +42,15 @@ impl std::fmt::Display for HandshakeError {
 
 impl std::error::Error for HandshakeError {}
 
+impl From<InputError> for HandshakeError {
+    fn from(error: InputError) -> Self {
+        match error {
+            InputError::Truncated => Self::IoError("failed to fill whole buffer".into()),
+            InputError::Malformed(reason) => Self::MalformedPayload(reason.into()),
+        }
+    }
+}
+
 /// Canonical handshake payload exchanged during session initialization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakePayload {
@@ -75,41 +84,23 @@ impl HandshakePayload {
     }
 
     /// Deserializes handshake payload from canonical LP binary format.
-    pub fn decode_canonical(mut reader: impl Read) -> Result<Self, HandshakeError> {
-        fn read_lp_string(r: &mut impl Read) -> Result<String, HandshakeError> {
-            let mut len_buf = [0u8; 4];
-            r.read_exact(&mut len_buf)
-                .map_err(|e| HandshakeError::IoError(e.to_string()))?;
-            let len = u32::from_be_bytes(len_buf) as usize;
-            let buf = bounded_bytes(r, len)?;
-            String::from_utf8(buf).map_err(|e| HandshakeError::MalformedPayload(e.to_string()))
+    ///
+    /// Bytes after the last field are ignored.
+    pub fn decode_canonical(bytes: &[u8]) -> Result<Self, HandshakeError> {
+        fn string(input: &mut BoundedInput<'_>) -> Result<String, HandshakeError> {
+            std::str::from_utf8(input.field()?)
+                .map(str::to_owned)
+                .map_err(|e| HandshakeError::MalformedPayload(e.to_string()))
         }
 
-        let node_id = read_lp_string(&mut reader)?;
-        let cluster_id = read_lp_string(&mut reader)?;
-
-        let mut ver_buf = [0u8; 2];
-        reader
-            .read_exact(&mut ver_buf)
-            .map_err(|e| HandshakeError::IoError(e.to_string()))?;
-        let protocol_version = u16::from_be_bytes(ver_buf);
-
-        let mut seq_buf = [0u8; 8];
-        reader
-            .read_exact(&mut seq_buf)
-            .map_err(|e| HandshakeError::IoError(e.to_string()))?;
-        let sequence_tick = u64::from_be_bytes(seq_buf);
-
-        let state_root = read_lp_string(&mut reader)?;
-        let transition_root = read_lp_string(&mut reader)?;
-
+        let mut input = BoundedInput::new(bytes);
         Ok(Self {
-            node_id,
-            cluster_id,
-            protocol_version,
-            sequence_tick,
-            state_root,
-            transition_root,
+            node_id: string(&mut input)?,
+            cluster_id: string(&mut input)?,
+            protocol_version: u16::from_be_bytes(input.fixed()?),
+            sequence_tick: input.u64()?,
+            state_root: string(&mut input)?,
+            transition_root: string(&mut input)?,
         })
     }
 }
@@ -160,26 +151,4 @@ impl HandshakeController {
             peer_transition_root: payload.transition_root.clone(),
         })
     }
-}
-
-fn bounded_bytes(reader: &mut impl Read, size: usize) -> Result<Vec<u8>, HandshakeError> {
-    if size > 16 * 1024 * 1024 {
-        return Err(HandshakeError::MalformedPayload("Field too large".into()));
-    }
-    let mut bytes = Vec::new();
-    reader
-        .take(size as u64)
-        .read_to_end(&mut bytes)
-        .map_err(|e| HandshakeError::IoError(e.to_string()))?;
-    if bytes.len() != size {
-        return Err(HandshakeError::MalformedPayload("Incomplete field".into()));
-    }
-    Ok(bytes)
-}
-
-#[test]
-fn field_length_is_bounded_and_short_reads_fail() {
-    assert!(bounded_bytes(&mut &b"abc"[..], 4).is_err());
-    assert!(bounded_bytes(&mut &b""[..], u32::MAX as usize).is_err());
-    assert_eq!(bounded_bytes(&mut &b"abc"[..], 3).unwrap(), b"abc");
 }
