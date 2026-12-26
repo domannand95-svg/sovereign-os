@@ -12,6 +12,7 @@ fn valid_base_receipt() -> ApprovalReceipt {
         proposal_id: "prop-010-b-test".to_string(),
         risk_context_id: "risk-ctx-prop-010-b-test".to_string(),
         approver_identity: "governance-node-alpha".to_string(),
+        intended_caller: "orchestrator_daemon".to_string(),
         approval_level: ApprovalLevel::Governance,
         timestamp: "2026-08-24T01:00:00Z".to_string(),
         expiration_timestamp: "2099-08-24T23:59:59Z".to_string(),
@@ -63,5 +64,5 @@ fn test_a010_c_004_approval_evidence_does_not_contain_execution_authority() {
     // raw shell scripts, execution tokens, or memory pointers.
     // It remains a purely descriptive data struct.
     assert!(receipt.validate_integrity().is_ok());
-    assert_eq!(std::mem::size_of::<ApprovalReceipt>(), 176); // Ensures struct size remains bound strictly to string references/enums
+    assert_eq!(std::mem::size_of::<ApprovalReceipt>(), 200); // Ensures struct size remains bound strictly to string references/enums
 }

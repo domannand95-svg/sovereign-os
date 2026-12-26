@@ -19,6 +19,8 @@ pub struct ApprovalReceipt {
     pub proposal_id: String,
     pub risk_context_id: String,
     pub approver_identity: String,
+    /// The only caller that may use this approval. Compared with the signed execution request.
+    pub intended_caller: String,
     pub approval_level: ApprovalLevel,
     pub timestamp: String,
     pub expiration_timestamp: String,

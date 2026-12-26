@@ -65,6 +65,7 @@ fn test_c011_proposal_not_found_in_gate() {
         proposal_id: "prop_nonexistent_123".to_string(),
         risk_context_id: "risk_ctx_any".to_string(),
         approver_identity: "governance_peer_1".to_string(),
+        intended_caller: "exec_agent_alpha".to_string(),
         approval_level: CoreApprovalLevel::Peer,
         timestamp: "2026-08-24T02:05:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -110,6 +111,7 @@ fn test_c011_004_relational_mismatch_rejected() {
         proposal_id: "prop_other_different_id".to_string(), // Mismatch with proposal
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_peer_1".to_string(),
+        intended_caller: "exec_agent_alpha".to_string(),
         approval_level: CoreApprovalLevel::Peer,
         timestamp: "2026-08-24T02:05:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -152,6 +154,7 @@ fn test_c011_005_risk_context_mismatch_rejected() {
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: "risk_ctx_stale_different".to_string(), // Mismatch
         approver_identity: "governance_peer_1".to_string(),
+        intended_caller: "exec_agent_alpha".to_string(),
         approval_level: CoreApprovalLevel::Peer,
         timestamp: "2026-08-24T02:05:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -198,6 +201,7 @@ fn test_c011_006_insufficient_approval_scope_rejected() {
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_peer_1".to_string(),
+        intended_caller: "exec_agent_alpha".to_string(),
         approval_level: CoreApprovalLevel::Peer, // Insufficient for High Risk
         timestamp: "2026-08-24T02:05:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -243,6 +247,7 @@ fn test_c011_007_to_010_atomic_claim_and_anti_replay_lockout() {
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_op_1".to_string(),
+        intended_caller: "exec_agent_alpha".to_string(),
         approval_level: CoreApprovalLevel::Operator,
         timestamp: "2026-08-24T02:05:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),

@@ -36,6 +36,7 @@ fn setup_fixtures(
         proposal_id: prop.proposal_id.clone(),
         risk_context_id: ctx.context_id.clone(),
         approver_identity: "governance-node".to_string(),
+        intended_caller: "orchestrator_daemon".to_string(),
         approval_level,
         timestamp: "2026-08-24T01:05:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),

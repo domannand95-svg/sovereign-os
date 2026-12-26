@@ -52,6 +52,7 @@ fn create_valid_evidence_package() -> ServiceEvidencePackage {
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_peer_1".to_string(),
+        intended_caller: "agent_runner_1".to_string(),
         approval_level: ApprovalLevel::Peer,
         timestamp: "2026-08-24T02:05:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),

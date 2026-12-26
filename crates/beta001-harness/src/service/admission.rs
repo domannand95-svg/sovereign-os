@@ -251,6 +251,22 @@ impl ExecutionAdmissionGate {
             &req.signature,
         )?;
 
+        // Both signatures are verified, so these are the approver's and the caller's own words.
+        if receipt.intended_caller.trim().is_empty()
+            || receipt.intended_caller != req.caller_identity
+        {
+            return Err(AdmissionError::RelationalMismatch(
+                "ApprovalReceipt.intended_caller does not match ExecutionRequest.caller_identity"
+                    .to_string(),
+            ));
+        }
+        if req.user_id.as_str() != proposal.proposer_identity {
+            return Err(AdmissionError::RelationalMismatch(
+                "ExecutionRequest.user_id does not match the user who made the proposal"
+                    .to_string(),
+            ));
+        }
+
         // 4. Risk Context Binding Match
         if receipt.risk_context_id != risk_ctx.context_id {
             return Err(AdmissionError::RiskContextMismatch);
