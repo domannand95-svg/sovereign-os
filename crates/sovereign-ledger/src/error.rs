@@ -28,8 +28,10 @@ pub enum LedgerError {
     LsnOverflow,
     /// The trusted history holds commitments for whole records that the segments do not have.
     ///
-    /// Reported at startup. It means loss or rollback, or a writer that is still running, and
-    /// never crash residue: a record is made durable before its commitment is written.
+    /// Reported at startup. It means loss or rollback, a ledger folder that is not mounted, or
+    /// a writer that is still running. It is not crash residue where directories can be
+    /// synchronized, because a record is made durable before its commitment is written. The
+    /// standard library offers no such synchronization on Windows.
     CommittedHistoryMissing,
 }
 

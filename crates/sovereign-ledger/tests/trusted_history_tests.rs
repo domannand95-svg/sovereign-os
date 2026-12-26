@@ -319,6 +319,21 @@ fn setting_aside_refuses_anything_else_and_changes_nothing() {
     fs::write(ledger.segment(4), &bytes).unwrap();
     unchanged(&ledger, 3);
     fs::remove_file(ledger.segment(4)).unwrap();
+    // Nor is a file with two records, or with another record's number.
+    fs::write(ledger.segment(3), [&bytes[..], &bytes[..]].concat()).unwrap();
+    unchanged(&ledger, 3);
+    fs::copy(ledger.segment(2), ledger.segment(3)).unwrap();
+    unchanged(&ledger, 3);
+    #[cfg(unix)]
+    {
+        let elsewhere = ledger.history().with_file_name("elsewhere");
+        fs::write(&elsewhere, &bytes).unwrap();
+        fs::remove_file(ledger.segment(3)).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, ledger.segment(3)).unwrap();
+        unchanged(&ledger, 3);
+        fs::remove_file(ledger.segment(3)).unwrap();
+    }
+    fs::write(ledger.segment(3), &bytes).unwrap();
     // Nor is a changed or missing committed record.
     let original = fs::read(ledger.segment(1)).unwrap();
     ledger.forge(1, EventType::RegistryMutation, b"forged");

@@ -120,7 +120,7 @@ impl LedgerAppendEngine {
                     AtomicPublishStage::PendingSynced => AppendCommitStage::PendingSynced,
                     AtomicPublishStage::Published => return,
                     AtomicPublishStage::Durable => {
-                        // The record is durable, so its commitment can never outlive it. A crash
+                        // The record is durable, so its commitment cannot outlive it. A crash
                         // before the commitment leaves an unacknowledged record, which
                         // `set_aside_unacknowledged_record` resolves.
                         witnessed =

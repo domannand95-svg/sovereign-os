@@ -10,8 +10,9 @@
 
 use crate::scan::{scan_segment_records, SegmentWalk};
 use crate::segment::sync_directory;
-use crate::{LedgerConfig, LedgerError, Lsn};
+use crate::{EventRecord, LedgerConfig, LedgerError, Lsn, RECORD_CHECKSUM_LEN, RECORD_HEADER_LEN};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Moves the unacknowledged record `lsn` out of the ledger, and returns its new path.
@@ -22,7 +23,13 @@ use std::path::{Path, PathBuf};
 /// party that can write only segments cannot do this.
 ///
 /// It refuses, and changes nothing, unless the history covers exactly the records before `lsn`,
-/// all of those are present and match it, and `lsn` is the single remaining segment.
+/// all of those are present and match it, and `lsn` is the single remaining segment, a regular
+/// file holding that one record.
+///
+/// An absent history counts as covering nothing. Before setting aside record 0, confirm that
+/// the history was never written, rather than lost or left out of a restore.
+///
+/// The ledger and the protected folder must be on one filesystem. Otherwise the move fails.
 pub fn set_aside_unacknowledged_record(
     config: &LedgerConfig,
     lsn: Lsn,
@@ -48,6 +55,7 @@ pub fn set_aside_unacknowledged_record(
         return Err(LedgerError::LsnSequenceGap);
     }
     let segment = walk.locate(config, lsn)?;
+    require_one_record(config, &segment, lsn)?;
     let kept = unused_name(config, lsn)?;
     fs::rename(&*segment, &kept).map_err(|_| LedgerError::WriteViolation)?;
     let parent = kept.parent().filter(|path| !path.as_os_str().is_empty());
@@ -55,6 +63,26 @@ pub fn set_aside_unacknowledged_record(
         .and_then(|()| sync_directory(&config.storage_root))
         .map_err(|_| LedgerError::CommitAmbiguous)?;
     Ok(kept)
+}
+
+/// An interrupted append leaves exactly one complete record in a regular file.
+fn require_one_record(config: &LedgerConfig, path: &Path, lsn: Lsn) -> Result<(), LedgerError> {
+    let corrupted = |_| LedgerError::SegmentCorrupted;
+    if !path.symlink_metadata().map_err(corrupted)?.is_file() {
+        return Err(LedgerError::SegmentCorrupted);
+    }
+    let overhead = RECORD_HEADER_LEN + RECORD_CHECKSUM_LEN;
+    let limit = config.max_record_payload_size.saturating_add(overhead) as u64;
+    let mut bytes = Vec::new();
+    let file = fs::File::open(path).map_err(corrupted)?;
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(corrupted)?;
+    let record = EventRecord::decode(&bytes)?;
+    if record.lsn != lsn || record.payload.len() + overhead != bytes.len() {
+        return Err(LedgerError::SegmentCorrupted);
+    }
+    Ok(())
 }
 
 fn unused_name(config: &LedgerConfig, lsn: Lsn) -> Result<PathBuf, LedgerError> {
