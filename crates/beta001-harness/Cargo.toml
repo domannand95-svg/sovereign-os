@@ -13,7 +13,7 @@ sovereign-agent-runtime = { version = "0.1.0", path = "../sovereign-agent-runtim
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-jsonschema = "0.59"
+jsonschema = "0.67"
 blake3 = "1.5"
 hex = "0.4"
 tempfile = "3"
