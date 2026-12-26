@@ -6,7 +6,12 @@ use crate::{
     RestorationError, RestorationSource,
 };
 use sovereign_core_asm::state::{StateCoordinate, StateVector};
-use std::{cell::Cell, fs};
+use std::{
+    cell::{Cell, RefCell},
+    fs,
+    io::{Seek, Write},
+    path::PathBuf,
+};
 
 #[derive(Default, Clone, Copy)]
 struct Trace {
@@ -22,6 +27,42 @@ struct Trace {
 
 thread_local! {
     static TRACE: Cell<Option<Trace>> = const { Cell::new(None) };
+    static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+}
+
+/// Off unless an os5_re test turns it on. Notes each request in order, as
+/// (size, already held), and can make the real file longer at a chosen request.
+#[derive(Default)]
+struct Watch {
+    path: PathBuf,
+    steps: Vec<(usize, Vec<u8>)>,
+    requests: Vec<(usize, usize)>,
+    growth: Vec<(usize, io::Result<(u64, u64)>)>,
+}
+
+/// Appends through a second handle. Returns the length before and after.
+fn append(path: &Path, bytes: &[u8]) -> io::Result<(u64, u64)> {
+    let mut file = fs::OpenOptions::new().append(true).open(path)?;
+    let before = file.metadata()?.len();
+    file.write_all(bytes)?;
+    Ok((before, file.metadata()?.len()))
+}
+
+/// Runs inside the reader, so it keeps any error for the test and never panics.
+fn watch(size: usize, resident: usize) {
+    let _ = WATCH.try_with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            if let Some(w) = slot.as_mut() {
+                w.requests.push((size, resident));
+                let now = w.requests.len();
+                for (at, bytes) in &w.steps {
+                    if *at == now {
+                        w.growth.push((now, append(&w.path, bytes)));
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn start(trace: Trace) {
@@ -52,6 +93,7 @@ pub(super) fn reserve(size: usize, resident: usize) -> Result<(), LedgerError> {
         t.peak = t.peak.max(t.live);
         TRACE.set(Some(t));
     }
+    watch(size, resident);
     Ok(())
 }
 
@@ -376,4 +418,239 @@ fn os5_v13_empty_ledger_configuration_boundary() {
     ));
     assert_eq!(trace().attempts, 0);
     assert_eq!(fs::read_dir(&cfg.storage_root).unwrap().count(), 0);
+}
+
+/// A fresh recorder for one read. Create it before the reader, so that the
+/// reader's buffers are released first. Clearing only empties the two slots.
+struct Watched;
+impl Watched {
+    fn start(path: &Path, steps: Vec<(usize, Vec<u8>)>) -> Self {
+        assert_eq!(TRACE.get().map_or(0, |t| t.live), 0);
+        let guard = Self;
+        start(Trace::default());
+        WATCH.set(Some(Watch {
+            path: path.into(),
+            steps,
+            ..Watch::default()
+        }));
+        guard
+    }
+
+    /// Prints and compares everything recorded for one finished read.
+    fn check(
+        &self,
+        case: &str,
+        requests: &[(usize, usize)],
+        peak: usize,
+        growth: &[(usize, u64, u64)],
+        lengths: (u64, u64),
+        position: Option<u64>,
+    ) {
+        let seen = WATCH.with_borrow_mut(|w| std::mem::take(w.as_mut().unwrap()));
+        let grown: Vec<_> = seen
+            .growth
+            .into_iter()
+            .map(|(at, result)| {
+                let (before, after) = result.unwrap();
+                (at, before, after)
+            })
+            .collect();
+        let last = fs::symlink_metadata(&seen.path).unwrap().len();
+        let position = position.map_or("not observable".into(), |n| n.to_string());
+        println!(
+            "{case}: initial {}, final {last}, requests (size, held) {:?}, allocations {}, peak {}, growth (request, before, after) {grown:?}, position: {position}",
+            lengths.0, seen.requests, trace().allocations, trace().peak
+        );
+        assert_eq!(seen.requests, requests);
+        assert_eq!(trace().attempts, requests.len());
+        assert_eq!(trace().allocations, requests.len());
+        assert_eq!(trace().peak, peak);
+        assert_eq!(grown, growth);
+        assert_eq!(last, lengths.1);
+    }
+}
+impl Drop for Watched {
+    fn drop(&mut self) {
+        let _ = TRACE.try_with(|t| t.set(None));
+        let _ = WATCH.try_with(|w| w.try_borrow_mut().map(|mut w| *w = None));
+    }
+}
+
+const LIMIT: usize = 16_384;
+
+/// A regular file of this length that can be opened and read.
+fn ready(path: &Path, len: u64) {
+    let meta = fs::symlink_metadata(path).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.len(), len);
+    File::open(path).unwrap().read_exact(&mut [0]).unwrap();
+}
+
+/// One record that the ledger's own writer made exactly as long as the limit.
+fn full(name: &str) -> (Ledger, PathBuf, Vec<u8>) {
+    let mut ledger = Ledger::new(name, &[]);
+    assert_eq!(ledger.0.max_segment_size, LIMIT);
+    ledger.0.max_record_payload_size = LIMIT - crate::config::MAX_RECORD_OVERHEAD;
+    let payload = vec![42; ledger.0.max_record_payload_size];
+    LedgerAppendEngine::bootstrap(ledger.0.clone())
+        .unwrap()
+        .append(EventType::RegistryMutation, &payload)
+        .unwrap();
+    let path = ledger.0.storage_root.join("0000000000000000.seg");
+    ready(&path, LIMIT as u64);
+    (ledger, path, payload)
+}
+
+#[test]
+fn os5_re1_oversized_segments_request_nothing() {
+    let (ledger, path, _) = full("re1");
+    let cfg = &ledger.0;
+    let refused = |kind: &str, len: u64| {
+        type Read<'a> = &'a dyn Fn() -> Result<(), LedgerError>;
+        let load: Read = &|| SegmentBuffer::new(LIMIT)?.load(&path);
+        let tail: Read = &|| discover_ledger_tail(cfg).map(|_| ());
+        let replay: Read = &|| ReplayIterator::bootstrap(cfg.clone(), Lsn(0)).map(|_| ());
+        for (way, read) in [("load", load), ("tail", tail), ("replay", replay)] {
+            ready(&path, len);
+            let watched = Watched::start(&path, vec![]);
+            assert_eq!(read(), Err(SegmentCorrupted));
+            let case = format!("RE1 {kind} {way}");
+            watched.check(&case, &[], 0, &[], (len, len), None);
+        }
+    };
+    append(&path, b"!").unwrap();
+    refused("ordinary", LIMIT as u64 + 1);
+
+    fs::remove_file(&path).unwrap();
+    let file = File::create_new(&path).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        assert!(std::process::Command::new("fsutil")
+            .args(["sparse", "setflag"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success());
+        // FILE_ATTRIBUTE_SPARSE_FILE, confirmed before the length is set.
+        let attributes = fs::symlink_metadata(&path).unwrap().file_attributes();
+        println!("RE1 sparse attribute {}", attributes & 0x200);
+        assert_eq!(attributes & 0x200, 0x200);
+    }
+    file.set_len(1 << 30).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let blocks = file.metadata().unwrap().blocks();
+        println!("RE1 sparse blocks {blocks}");
+        assert_eq!(blocks, 0);
+    }
+    drop(file);
+    refused("sparse", 1 << 30);
+}
+
+#[test]
+fn os5_re2_largest_segment_and_peak() {
+    let (ledger, path, payload) = full("re2");
+    let len = LIMIT as u64;
+    {
+        ready(&path, len);
+        let watched = Watched::start(&path, vec![]);
+        let tail = discover_ledger_tail(&ledger.0).unwrap();
+        assert_eq!(
+            (tail.tail_lsn, tail.segments_scanned, tail.records_validated),
+            (Some(Lsn(0)), 1, 1)
+        );
+        assert_eq!(trace().live, 0);
+        watched.check("RE2 tail", &[(LIMIT, 0)], LIMIT, &[], (len, len), None);
+    }
+    ready(&path, len);
+    let watched = Watched::start(&path, vec![]);
+    let mut it = ReplayIterator::bootstrap(ledger.0.clone(), Lsn(0)).unwrap();
+    assert_eq!(it.next_record().unwrap().unwrap().payload, payload);
+    assert_eq!(trace().live, LIMIT);
+    assert!(it.next_record().is_none());
+    drop(it);
+    assert_eq!(trace().live, 0);
+    watched.check("RE2 replay", &[(LIMIT, 0)], LIMIT, &[], (len, len), None);
+}
+
+/// Passes a real file through unchanged and notes each read's result.
+struct Through<'a> {
+    file: &'a File,
+    reads: Vec<Result<usize, io::ErrorKind>>,
+}
+impl Read for Through<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let result = self.file.read(out);
+        self.reads
+            .push(result.as_ref().map(|n| *n).map_err(|e| e.kind()));
+        result
+    }
+}
+
+#[test]
+fn os5_re3_segment_grows_during_read() {
+    let limit = LIMIT as u64;
+    {
+        let (_ledger, path, _) = full("re3a");
+        let bytes = fs::read(&path).unwrap();
+        let file = File::options().write(true).open(&path).unwrap();
+        file.set_len(limit - 1).unwrap();
+        drop(file);
+        ready(&path, limit - 1);
+        let watched = Watched::start(&path, vec![(1, vec![bytes[LIMIT - 1]])]);
+        let mut reader = SegmentBuffer::new(LIMIT).unwrap();
+        reader.load(&path).unwrap();
+        assert_eq!(&*reader, bytes);
+        assert_eq!(trace().live, LIMIT);
+        drop(reader);
+        assert_eq!(trace().live, 0);
+        watched.check(
+            "RE3a load",
+            &[(LIMIT - 1, 0), (LIMIT, LIMIT - 1)],
+            2 * LIMIT - 1,
+            &[(1, limit - 1, limit)],
+            (limit - 1, limit),
+            None,
+        );
+    }
+
+    let half = LIMIT / 2;
+    let (first, last) = (half as u64, half as u64 + 1 + (1 << 20));
+    let requests = [(half, 0), (LIMIT, half)];
+    let growth = [(1, first, first + 1), (2, first + 1, last)];
+    let steps = || vec![(1, vec![1]), (2, vec![2; 1 << 20])];
+    for (case, inner) in [("RE3b load", false), ("RE3c fill", true)] {
+        let ledger = Ledger::new("re3", &[]);
+        let path = ledger.0.storage_root.join("0000000000000000.seg");
+        fs::write(&path, vec![0; half]).unwrap();
+        ready(&path, first);
+        let watched = Watched::start(&path, steps());
+        let mut reader = SegmentBuffer::new(LIMIT).unwrap();
+        let mut position = None;
+        if inner {
+            let mut file = File::open(&path).unwrap();
+            let initial = file.metadata().unwrap().len();
+            assert_eq!(initial, first);
+            let mut input = Through {
+                file: &file,
+                reads: vec![],
+            };
+            let result = reader.fill(&mut input, initial as usize);
+            println!("{case}: reads {:?}", input.reads);
+            assert_eq!(result, Err(SegmentCorrupted));
+            let total: usize = input.reads.into_iter().map(|n| n.unwrap()).sum();
+            assert_eq!(total, LIMIT + 1);
+            position = Some(file.stream_position().unwrap());
+            assert_eq!(position, Some(limit + 1));
+        } else {
+            assert_eq!(reader.load(&path), Err(SegmentCorrupted));
+        }
+        assert!(reader.is_empty());
+        assert_eq!(trace().live, 0);
+        drop(reader);
+        let lengths = (first, last);
+        watched.check(case, &requests, half + LIMIT, &growth, lengths, position);
+    }
 }

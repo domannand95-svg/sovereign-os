@@ -57,6 +57,7 @@ impl Budget {
         {
             LIVE.set(n);
             self.events.borrow_mut().push(n);
+            tests::watch(n);
         }
     }
 
@@ -214,7 +215,63 @@ fn fill<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
+    use std::cell::RefCell;
+    use std::io::{Seek, Write};
+    use std::path::PathBuf;
+
+    thread_local! {
+        static WATCH: RefCell<Option<Watch>> = const { RefCell::new(None) };
+    }
+
+    /// Off unless os5_re5 turns it on. Notes each new total, and whether it
+    /// was a charge, and can make the real file longer at a chosen charge.
+    #[derive(Default)]
+    struct Watch {
+        path: PathBuf,
+        steps: Vec<(usize, u64)>,
+        last: usize,
+        charges: usize,
+        totals: Vec<(bool, usize)>,
+        growth: Vec<(usize, io::Result<(u64, u64)>)>,
+    }
+
+    /// Runs inside the reader and on release, so it keeps any error for the
+    /// test and never panics. Only an increase counts as a charge.
+    pub(super) fn watch(total: usize) {
+        let _ = WATCH.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                if let Some(w) = slot.as_mut() {
+                    let charge = total > w.last;
+                    w.last = total;
+                    w.totals.push((charge, total));
+                    if !charge {
+                        return;
+                    }
+                    w.charges += 1;
+                    for (at, count) in &w.steps {
+                        if *at == w.charges {
+                            w.growth.push((*at, extend(&w.path, *count)));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// Appends `count` bytes through a second handle, each byte following from
+    /// its offset. Returns the length before and after.
+    fn extend(path: &Path, count: u64) -> io::Result<(u64, u64)> {
+        let mut file = File::options().append(true).open(path)?;
+        let before = file.metadata()?.len();
+        let mut at = before;
+        while at < before + count {
+            let end = (at + (1 << 20)).min(before + count);
+            let bytes: Vec<u8> = (at..end).map(|n| (n % 251) as u8).collect();
+            file.write_all(&bytes)?;
+            at = end;
+        }
+        Ok((before, file.metadata()?.len()))
+    }
 
     #[test]
     fn os5_sv1_sv4_oversize_before_charge() {
@@ -305,5 +362,139 @@ mod tests {
             Err(Refused)
         ));
         assert_eq!(*b.events.borrow(), [2, 0]);
+    }
+
+    /// Create it before the budget and reader. Clearing only empties the slot.
+    struct Watched;
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            let _ = WATCH.try_with(|w| w.try_borrow_mut().map(|mut w| *w = None));
+        }
+    }
+
+    /// One folder per case, removed before the next case starts.
+    struct Folder(PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Passes a real file through unchanged and notes each read's result.
+    struct Through<'a> {
+        file: &'a File,
+        reads: Vec<Result<usize, io::ErrorKind>>,
+    }
+    impl Read for Through<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let result = self.file.read(out);
+            self.reads
+                .push(result.as_ref().map(|n| *n).map_err(|e| e.kind()));
+            result
+        }
+    }
+
+    #[test]
+    fn os5_re5_snapshot_grows_during_read() {
+        const E: usize = ENVELOPE;
+        let (limit, half, more) = (E as u64, E as u64 / 2, E as u64 / 2 + (1 << 20));
+        let last = half + 1 + more;
+        let mut done: Option<PathBuf> = None;
+        for case in ["RE5a read", "RE5b read", "RE5c fill"] {
+            assert!(done.is_none_or(|old| !old.exists()));
+            let name = format!("os5-re5-{}-{}", &case[3..4], std::process::id());
+            let folder = Folder(std::env::temp_dir().join(name));
+            std::fs::create_dir(&folder.0).unwrap();
+            let path = folder.0.join("growing.snap");
+            let accepted = case == "RE5a read";
+            let initial = if accepted { limit - 1 } else { half };
+            File::create_new(&path).unwrap();
+            assert_eq!(extend(&path, initial).unwrap(), (0, initial));
+            let meta = path.symlink_metadata().unwrap();
+            assert!(meta.is_file());
+            assert_eq!(meta.len(), initial);
+            File::open(&path).unwrap().read_exact(&mut [0]).unwrap();
+
+            let _watched = Watched;
+            WATCH.set(Some(Watch {
+                path: path.clone(),
+                steps: if accepted {
+                    vec![(1, 1)]
+                } else {
+                    vec![(1, 1), (2, more)]
+                },
+                ..Watch::default()
+            }));
+            let budget = Budget::single();
+            let mut position = "not observable".to_string();
+            match case {
+                "RE5a read" => {
+                    let block = read(&path, &budget, E).unwrap();
+                    assert_eq!(block.bytes.len(), E);
+                    let same = |(n, b): (usize, &u8)| *b == (n % 251) as u8;
+                    assert!(block.bytes.iter().enumerate().all(same));
+                    assert_eq!(budget.live.get(), E);
+                }
+                "RE5b read" => {
+                    let result = read(&path, &budget, E);
+                    assert!(matches!(result, Err(SegmentCorrupted)));
+                }
+                _ => {
+                    let mut file = File::open(&path).unwrap();
+                    let length = file.metadata().unwrap().len();
+                    assert_eq!(length, initial);
+                    let mut input = Through {
+                        file: &file,
+                        reads: vec![],
+                    };
+                    let checks = RefCell::new(vec![]);
+                    let result = fill(&mut input, &budget, length as usize, E, || {
+                        let len = file.metadata().map(|m| m.len());
+                        let noted = len.as_ref().map(|n| *n).map_err(|e| e.kind());
+                        checks.borrow_mut().push(noted);
+                        len
+                    });
+                    println!("{case}: reads {:?}, final checks {checks:?}", input.reads);
+                    assert!(matches!(result, Err(SegmentCorrupted)));
+                    assert_eq!(checks.into_inner(), [Ok(last)]);
+                    let total: usize = input.reads.into_iter().map(|n| n.unwrap()).sum();
+                    assert_eq!(total, E);
+                    let at = file.stream_position().unwrap();
+                    position = at.to_string();
+                    assert_eq!(at, limit);
+                }
+            }
+            assert_eq!(budget.live.get(), 0);
+
+            let seen = WATCH.take().unwrap();
+            let grown: Vec<_> = seen
+                .growth
+                .into_iter()
+                .map(|(at, result)| {
+                    let (before, after) = result.unwrap();
+                    (at, before, after)
+                })
+                .collect();
+            let end = path.symlink_metadata().unwrap().len();
+            println!(
+                "{case}: initial {initial}, final {end}, totals (charge, live) {:?}, growth (charge, before, after) {grown:?}, position: {position}",
+                seen.totals
+            );
+            if accepted {
+                let totals = [(true, E - 1), (true, 2 * E - 1), (false, E), (false, 0)];
+                assert_eq!(seen.totals, totals);
+                assert_eq!(grown, [(1, limit - 1, limit)]);
+                assert_eq!(end, limit);
+            } else {
+                let totals = [(true, E / 2), (true, E / 2 + E), (false, E), (false, 0)];
+                assert_eq!(seen.totals, totals);
+                assert_eq!(grown, [(1, half, half + 1), (2, half + 1, last)]);
+                assert_eq!(end, last);
+            }
+            let events: Vec<_> = seen.totals.iter().map(|(_, n)| *n).collect();
+            assert_eq!(*budget.events.borrow(), events);
+            done = Some(folder.0.clone());
+        }
+        assert!(done.is_some_and(|old| !old.exists()));
     }
 }

@@ -627,6 +627,61 @@ mod tests {
         fs::remove_dir_all(cfg.storage_root).unwrap();
     }
 
+    /// The largest versioned snapshot. A legacy header is 8 bytes shorter, so
+    /// that format's peak would be 8 bytes higher. This does not measure it.
+    #[test]
+    fn os5_re4_largest_versioned_snapshot_and_peak() {
+        struct Folder(PathBuf);
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let cfg = test_config("re4");
+        let _folder = Folder(cfg.storage_root.clone());
+        let size = ENVELOPE - SNAPSHOT_HEADER_LEN - SNAPSHOT_CHECKSUM_LEN;
+        let data: Vec<u8> = (0..size).map(|n| (n % 251) as u8).collect();
+        let path = LedgerSnapshotManager::write_snapshot(&cfg, Lsn(1), [3; 32], &data).unwrap();
+        let length = || {
+            let meta = path.symlink_metadata().unwrap();
+            assert!(meta.is_file());
+            meta.len()
+        };
+        let initial = length();
+        assert_eq!(initial, ENVELOPE as u64);
+        io::Read::read_exact(&mut fs::File::open(&path).unwrap(), &mut [0]).unwrap();
+
+        let budget = Budget::single();
+        assert_eq!(LIVE.get(), 0);
+        let (header, payload) =
+            LedgerSnapshotManager::read_charged(&cfg, Lsn(1), &budget, ENVELOPE).unwrap();
+        println!(
+            "RE4 versioned: initial {initial}, final {}, totals {:?}, growth none, position: not observable",
+            length(),
+            budget.events.borrow()
+        );
+        assert_eq!(
+            header,
+            SnapshotHeader {
+                format_version: SNAPSHOT_FORMAT_VERSION,
+                associated_lsn: Lsn(1),
+                state_root_hash: [3; 32],
+                payload_len: size as u32,
+            }
+        );
+        assert!(payload.bytes == data);
+        assert_eq!(
+            *budget.events.borrow(),
+            [67_108_864, 134_217_672, 67_108_808]
+        );
+        drop(payload);
+        assert_eq!(
+            *budget.events.borrow(),
+            [67_108_864, 134_217_672, 67_108_808, 0]
+        );
+        assert_eq!(length(), ENVELOPE as u64);
+    }
+
     #[test]
     fn os5_sv5_sv8_sv12_envelope_overlap_and_transfer() {
         let cfg = test_config("sv5");
