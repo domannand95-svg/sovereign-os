@@ -42,7 +42,11 @@ impl Fixture {
     }
 
     fn rebuild(&self) -> Result<(RegistryGraph, Option<Lsn>), EngineBootError<()>> {
-        rebuild_registry(&self.1, Some(Lsn(2)))
+        rebuild_registry(
+            &self.1,
+            Some(Lsn(2)),
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
     }
 }
 
@@ -72,7 +76,12 @@ fn ledger_error<T>(result: Result<T, EngineBootError<()>>) -> LedgerError {
 #[test]
 fn os5_c1_v07_boot_and_rebuild_errors() {
     let fixture = Fixture::new("v07", &nodes());
-    let engine = SovereignEngine::boot(&fixture.1, Mapper).unwrap();
+    let engine = SovereignEngine::boot(
+        &fixture.1,
+        Mapper,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    )
+    .unwrap();
     assert_eq!(engine.final_lsn(), Some(Lsn(2)));
     assert_eq!(fixture.rebuild().unwrap().1, Some(Lsn(2)));
     // Changes made after restoration and before the rebuild.

@@ -354,10 +354,14 @@ mod tests {
             .rejected
             .iter()
             .all(|r| r.reason == RejectionReason::FilenameMismatch));
-        assert!(SovereignEngine::boot(&cfg, LsnMapper)
-            .unwrap()
-            .registry()
-            .contains(&node.caid()));
+        assert!(SovereignEngine::boot(
+            &cfg,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap()
+        )
+        .unwrap()
+        .registry()
+        .contains(&node.caid()));
         fs::write(cfg.storage_root.join("0000000000000003.snap"), [0; 8]).unwrap();
         assert_eq!(
             snapshot_candidates_descending(&cfg),
@@ -370,7 +374,11 @@ mod tests {
             ))
         ));
         assert!(matches!(
-            SovereignEngine::boot(&cfg, LsnMapper),
+            SovereignEngine::boot(
+                &cfg,
+                LsnMapper,
+                sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap()
+            ),
             Err(EngineBootError::Restoration(RestorationError::Ledger(
                 LedgerError::SnapshotResourceRefused
             )))
@@ -382,7 +390,12 @@ mod tests {
     fn os5_v10_directive_configuration_refusal() {
         let cfg = config("os5_v10");
         let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
-        let mut engine = SovereignEngine::boot(&cfg, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &cfg,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let first =
             RegistryNode::new(RegistryNodeType::Capability, b"one".to_vec(), vec![]).unwrap();
         let second =
@@ -445,13 +458,21 @@ mod tests {
         drop(writer);
         let restored = initialize_from_snapshot_or_replay(&cfg, LsnMapper).unwrap();
         assert_eq!(restored.final_lsn, Some(Lsn(0)));
-        assert!(rebuild_registry::<MappingError>(&cfg, restored.final_lsn)
-            .unwrap()
-            .0
-            .contains(&node.caid()));
+        assert!(rebuild_registry::<MappingError>(
+            &cfg,
+            restored.final_lsn,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap()
+        )
+        .unwrap()
+        .0
+        .contains(&node.caid()));
         cfg.max_segment_size = isize::MAX as usize + 1;
         assert!(matches!(
-            rebuild_registry::<MappingError>(&cfg, restored.final_lsn),
+            rebuild_registry::<MappingError>(
+                &cfg,
+                restored.final_lsn,
+                sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap()
+            ),
             Err(EngineBootError::Ledger(LedgerError::SegmentResourceRefused))
         ));
         fs::remove_dir_all(&cfg.storage_root).unwrap();
@@ -808,7 +829,11 @@ mod tests {
                 fs::write(self.0.storage_root.join(name), bytes).unwrap();
             }
             fn boot(&self) -> Result<SovereignEngine, EngineBootError<std::convert::Infallible>> {
-                SovereignEngine::boot(&self.0, Mapper)
+                SovereignEngine::boot(
+                    &self.0,
+                    Mapper,
+                    sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+                )
             }
         }
         impl Drop for Dir {
