@@ -257,6 +257,7 @@ impl RegistryGraph {
         work.charge(1)?; // proposed depth
         let mut depth = 0;
         // Only read slice lengths before reserving each reference and lookup.
+        #[allow(clippy::needless_range_loop)] // charge before reading the reference
         for i in 0..parents.len() {
             work.charge(2)?;
             #[cfg(test)]
@@ -315,6 +316,7 @@ impl RegistryGraph {
             let depth = pending[&id].max(self.depths[&id]);
             pending.insert(id, depth);
             if let Some(children) = self.dependents.get(&id) {
+                #[allow(clippy::needless_range_loop)] // charge before reading the reference
                 for i in 0..children.len() {
                     work.charge(3)?; // second edge pass, target inspection and depth proposal
                     #[cfg(test)]
