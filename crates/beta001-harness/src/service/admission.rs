@@ -22,7 +22,7 @@ use crate::risk::{
 use crate::service_contract::{
     AuthorityDeltaZero, BlastRadius, ClaimState, DispatchState, ExecutionId, ExecutionRequest,
     ExecutionResponse, LifecycleState, OutcomeState, ProposalId, ProposalRequest, ProposalResponse,
-    ProposedOperation, RequiredApprovalLevel, RiskContext, RiskLevel, SchemaVersionV1,
+    ProposedOperation, RequiredApprovalLevel, RiskContext, RiskLevel, SchemaVersionV1, SessionId,
     Sha256Digest,
 };
 
@@ -51,7 +51,7 @@ impl From<ApprovalValidationError> for AdmissionError {
 
 /// Proposal Admission Gate: Ingests raw intent, computes risk, and admits proposal state.
 pub struct ProposalAdmissionGate {
-    admitted_proposals: Mutex<HashMap<String, (GovernedActionProposal, RiskEvaluationContext)>>,
+    admitted_proposals: Mutex<HashMap<String, AdmittedProposal>>,
     seen_proposal_digests: Mutex<HashSet<String>>,
 }
 
@@ -74,17 +74,9 @@ impl ProposalAdmissionGate {
         &self,
         req: &ProposalRequest,
     ) -> Result<ProposalResponse, AdmissionError> {
-        // 1. Compute deterministic hash for provenance & proposal ID
-        let mut hasher = Sha256::new();
-        hasher.update(req.user_id.as_str().as_bytes());
-        hasher.update(req.session_id.as_str().as_bytes());
-        hasher.update(req.intent.as_bytes());
-        hasher.update(format!("{:?}", req.proposed_operation).as_bytes());
-        for evidence in &req.source_evidence_references {
-            hasher.update(evidence.as_str().as_bytes());
-        }
-        hasher.update(req.timestamp.to_rfc3339().as_bytes());
-        let digest_hex = hex::encode(hasher.finalize());
+        // 1. Derive the proposal, its risk and its provenance from the request alone
+        let (proposal, risk_context) = govern(req);
+        let digest_hex = proposal.provenance_digest.clone();
 
         // 2. Check replay WITHOUT mutating state (anti-poisoning)
         {
@@ -94,40 +86,12 @@ impl ProposalAdmissionGate {
             }
         }
 
-        let proposal_id_str = format!("prop_{}", &digest_hex[..24]);
+        let proposal_id_str = proposal.proposal_id.clone();
         let proposal_id = ProposalId::new(proposal_id_str.clone())
             .map_err(|e| AdmissionError::RelationalMismatch(e.to_string()))?;
 
-        // 3. Hydrate core GovernedActionProposal
-        let proposal = GovernedActionProposal {
-            schema_version: "v1.0.0".to_string(),
-            proposal_id: proposal_id_str.clone(),
-            proposer_identity: req.user_id.as_str().to_string(),
-            source_evidence_references: req
-                .source_evidence_references
-                .iter()
-                .map(|e| e.as_str().to_string())
-                .collect(),
-            intent: req.intent.clone(),
-            proposed_operation: match req.proposed_operation {
-                ProposedOperation::EmitNotification => CoreProposedOperation::EmitNotification,
-                ProposedOperation::RequestReview => CoreProposedOperation::RequestReview,
-                ProposedOperation::RequestApproval => CoreProposedOperation::RequestApproval,
-                ProposedOperation::RequestStateMutation => {
-                    CoreProposedOperation::RequestStateMutation
-                }
-            },
-            risk_evaluation_reference: None,
-            created_timestamp: req.timestamp.to_rfc3339(),
-            expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
-            provenance_digest: digest_hex.clone(),
-        };
-
-        // 4. Validate proposal semantics via Core Kernel
+        // 3. Validate proposal semantics via Core Kernel
         proposal.validate()?;
-
-        // 5. Deterministic Risk Classification
-        let risk_context = RiskEvaluator::evaluate_proposal(&proposal);
 
         let required_approval_level = match risk_context.risk_level {
             CoreRiskLevel::Low => RequiredApprovalLevel::Peer,
@@ -164,14 +128,17 @@ impl ProposalAdmissionGate {
             timestamp: req.timestamp,
         };
 
-        // 6. Atomically record admitted state and replay digest
+        // 4. Atomically record admitted state and replay digest
         {
             let mut seen = self.seen_proposal_digests.lock().unwrap();
             seen.insert(digest_hex);
         }
         {
             let mut store = self.admitted_proposals.lock().unwrap();
-            store.insert(proposal_id_str, (proposal, risk_context));
+            store.insert(
+                proposal_id_str,
+                (proposal, risk_context, req.session_id.clone()),
+            );
         }
 
         Ok(response)
@@ -182,9 +149,153 @@ impl ProposalAdmissionGate {
         &self,
         proposal_id: &str,
     ) -> Option<(GovernedActionProposal, RiskEvaluationContext)> {
+        self.lookup(proposal_id)
+            .map(|(proposal, risk, _)| (proposal, risk))
+    }
+
+    fn lookup(&self, proposal_id: &str) -> Option<AdmittedProposal> {
         let store = self.admitted_proposals.lock().unwrap();
         store.get(proposal_id).cloned()
     }
+}
+
+type AdmittedProposal = (GovernedActionProposal, RiskEvaluationContext, SessionId);
+
+/// Hashes each part with its length, so moving text between parts changes the result.
+fn framed_digest<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part.as_bytes());
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Derives the governed proposal and its risk from a request. Admission and later evidence
+/// checks both use this, so neither has to trust a stored or supplied copy.
+pub(crate) fn govern(req: &ProposalRequest) -> (GovernedActionProposal, RiskEvaluationContext) {
+    let operation = format!("{:?}", req.proposed_operation);
+    let created = req.timestamp.to_rfc3339();
+    let mut parts = vec![
+        "SOVEREIGN_OS:PROPOSAL:v2",
+        req.user_id.as_str(),
+        req.session_id.as_str(),
+        &req.intent,
+        &operation,
+        &created,
+    ];
+    let evidence = req.source_evidence_references.iter();
+    parts.extend(evidence.map(|digest| digest.as_str()));
+    let digest = framed_digest(parts);
+    let proposal = GovernedActionProposal {
+        schema_version: "v1.0.0".to_string(),
+        // The approver signs this identifier, so it carries the whole digest.
+        proposal_id: format!("prop_{digest}"),
+        proposer_identity: req.user_id.as_str().to_string(),
+        source_evidence_references: req
+            .source_evidence_references
+            .iter()
+            .map(|e| e.as_str().to_string())
+            .collect(),
+        intent: req.intent.clone(),
+        proposed_operation: match req.proposed_operation {
+            ProposedOperation::EmitNotification => CoreProposedOperation::EmitNotification,
+            ProposedOperation::RequestReview => CoreProposedOperation::RequestReview,
+            ProposedOperation::RequestApproval => CoreProposedOperation::RequestApproval,
+            ProposedOperation::RequestStateMutation => CoreProposedOperation::RequestStateMutation,
+        },
+        risk_evaluation_reference: None,
+        created_timestamp: created,
+        expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
+        provenance_digest: digest,
+    };
+    let risk = RiskEvaluator::evaluate_proposal(&proposal);
+    (proposal, risk)
+}
+
+/// The one authorization check for every path that leads to execution.
+///
+/// `proposal` and `risk` must be derived by the verifier, never taken from the caller. The
+/// approver's and the caller's signatures must both hold and must name the same proposal,
+/// caller, user and risk, at a sufficient approval level. Returns the only execution
+/// identifier that this signed request can have.
+pub(crate) fn authorize(
+    req: &ExecutionRequest,
+    proposal: &GovernedActionProposal,
+    risk: &RiskEvaluationContext,
+    receipt: &ApprovalReceipt,
+) -> Result<ExecutionId, AdmissionError> {
+    // Relational Matching: Request vs Proposal vs Receipt
+    if req.proposal_id.as_str() != proposal.proposal_id {
+        return Err(AdmissionError::RelationalMismatch(
+            "ExecutionRequest.proposal_id does not match GovernedActionProposal.proposal_id"
+                .to_string(),
+        ));
+    }
+
+    if req.approval_receipt_id.as_str() != receipt.receipt_id {
+        return Err(AdmissionError::RelationalMismatch(
+            "ExecutionRequest.approval_receipt_id does not match ApprovalReceipt.receipt_id"
+                .to_string(),
+        ));
+    }
+
+    if receipt.proposal_id != proposal.proposal_id {
+        return Err(AdmissionError::RelationalMismatch(
+            "ApprovalReceipt.proposal_id does not match GovernedActionProposal.proposal_id"
+                .to_string(),
+        ));
+    }
+
+    // Receipt Integrity Validation
+    receipt.validate_integrity()?;
+    let mut unsigned = req.clone();
+    unsigned.signature.clear();
+    crate::approval::verify_signed(
+        "SOVEREIGN_EXECUTION_KEY",
+        b"execution-v1",
+        &(&unsigned, receipt, proposal),
+        &req.signature,
+    )?;
+
+    // Both signatures are verified, so these are the approver's and the caller's own words.
+    if receipt.intended_caller.trim().is_empty() || receipt.intended_caller != req.caller_identity {
+        return Err(AdmissionError::RelationalMismatch(
+            "ApprovalReceipt.intended_caller does not match ExecutionRequest.caller_identity"
+                .to_string(),
+        ));
+    }
+    if req.user_id.as_str() != proposal.proposer_identity {
+        return Err(AdmissionError::RelationalMismatch(
+            "ExecutionRequest.user_id does not match the user who made the proposal".to_string(),
+        ));
+    }
+
+    // Risk Context Binding Match
+    if receipt.risk_context_id != risk.context_id {
+        return Err(AdmissionError::RiskContextMismatch);
+    }
+
+    // Approval Scope & Hierarchy Check
+    let required_level = match risk.risk_level {
+        CoreRiskLevel::Low => CoreApprovalLevel::Peer,
+        CoreRiskLevel::Medium => CoreApprovalLevel::Operator,
+        CoreRiskLevel::High | CoreRiskLevel::Critical => CoreApprovalLevel::Governance,
+    };
+    receipt
+        .verify_scope(required_level)
+        .map_err(|_| AdmissionError::InsufficientApprovalScope)?;
+
+    let issued = req.timestamp.to_rfc3339();
+    let digest = framed_digest([
+        "SOVEREIGN_OS:EXECUTION_ID:v2",
+        &proposal.proposal_id,
+        &receipt.receipt_id,
+        &req.caller_identity,
+        &issued,
+    ]);
+    ExecutionId::new(format!("exe_{}", &digest[..24]))
+        .map_err(|e| AdmissionError::RelationalMismatch(e.to_string()))
 }
 
 /// Execution Admission Gate: Evaluates authorization binding and claims pre-dispatch execution tokens.
@@ -214,51 +325,20 @@ impl ExecutionAdmissionGate {
         receipt: &ApprovalReceipt,
     ) -> Result<ExecutionResponse, AdmissionError> {
         // 1. Authoritative lookup from ProposalAdmissionGate
-        let (proposal, risk_ctx) = proposal_gate
-            .get_admitted(req.proposal_id.as_str())
+        let (proposal, risk_ctx, session_id) = proposal_gate
+            .lookup(req.proposal_id.as_str())
             .ok_or(AdmissionError::ProposalNotFound)?;
 
-        // 2. Relational Matching: Request vs Proposal vs Receipt
-        if req.proposal_id.as_str() != proposal.proposal_id {
+        // 2. Signatures, relational bindings, risk and approval level
+        let execution_id = authorize(req, &proposal, &risk_ctx, receipt)?;
+        if req.session_id != session_id {
             return Err(AdmissionError::RelationalMismatch(
-                "ExecutionRequest.proposal_id does not match GovernedActionProposal.proposal_id"
+                "ExecutionRequest.session_id does not match the session that made the proposal"
                     .to_string(),
             ));
         }
 
-        if req.approval_receipt_id.as_str() != receipt.receipt_id {
-            return Err(AdmissionError::RelationalMismatch(
-                "ExecutionRequest.approval_receipt_id does not match ApprovalReceipt.receipt_id"
-                    .to_string(),
-            ));
-        }
-
-        if receipt.proposal_id != proposal.proposal_id {
-            return Err(AdmissionError::RelationalMismatch(
-                "ApprovalReceipt.proposal_id does not match GovernedActionProposal.proposal_id"
-                    .to_string(),
-            ));
-        }
-
-        // 3. Receipt Integrity Validation
-        receipt.validate_integrity()?;
-
-        // 4. Risk Context Binding Match
-        if receipt.risk_context_id != risk_ctx.context_id {
-            return Err(AdmissionError::RiskContextMismatch);
-        }
-
-        // 5. Approval Scope & Hierarchy Check
-        let required_level = match risk_ctx.risk_level {
-            CoreRiskLevel::Low => CoreApprovalLevel::Peer,
-            CoreRiskLevel::Medium => CoreApprovalLevel::Operator,
-            CoreRiskLevel::High | CoreRiskLevel::Critical => CoreApprovalLevel::Governance,
-        };
-        receipt
-            .verify_scope(required_level)
-            .map_err(|_| AdmissionError::InsufficientApprovalScope)?;
-
-        // 6. Anti-Replay: Consume (proposal_id, approval_receipt_id) tuple
+        // 3. Anti-Replay: Consume (proposal_id, approval_receipt_id) tuple
         let auth_key = (proposal.proposal_id.clone(), receipt.receipt_id.clone());
         {
             let mut consumed = self.consumed_authorizations.lock().unwrap();
@@ -268,22 +348,10 @@ impl ExecutionAdmissionGate {
             consumed.insert(auth_key);
         }
 
-        // 7. Atomically derive unique execution_id
-        let mut hasher = Sha256::new();
-        hasher.update(proposal.proposal_id.as_bytes());
-        hasher.update(receipt.receipt_id.as_bytes());
-        hasher.update(req.caller_identity.as_bytes());
-        hasher.update(req.timestamp.to_rfc3339().as_bytes());
-        let exec_digest = hex::encode(hasher.finalize());
-        let execution_id_str = format!("exe_{}", &exec_digest[..24]);
-
-        let execution_id = ExecutionId::new(execution_id_str)
-            .map_err(|e| AdmissionError::RelationalMismatch(e.to_string()))?;
-
         let evidence_package_digest = Sha256Digest::new(proposal.provenance_digest.clone())
             .map_err(|e| AdmissionError::RelationalMismatch(e.to_string()))?;
 
-        // 8. Emit Pre-Dispatch ExecutionResponse (NOT_DISPATCHED / PENDING)
+        // 4. Emit Pre-Dispatch ExecutionResponse (NOT_DISPATCHED / PENDING)
         Ok(ExecutionResponse {
             schema_version: SchemaVersionV1,
             execution_id,

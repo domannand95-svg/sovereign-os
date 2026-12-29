@@ -1,5 +1,5 @@
-use chrono::Utc;
 use serde::Serialize;
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. DETERMINISTIC ORCHESTRATION ENGINE DOMAIN TYPES & CONTRACT
@@ -96,7 +96,7 @@ impl GovernanceOrchestrator for StandardGovernanceOrchestrator {
         let transition_digest = format!(
             "sha256:transition_{}_{}",
             evidence_digest.len(),
-            Utc::now().timestamp_subsec_nanos()
+            Stamp::now().timestamp_subsec_nanos()
         );
 
         Ok(WorkflowStateTransition {

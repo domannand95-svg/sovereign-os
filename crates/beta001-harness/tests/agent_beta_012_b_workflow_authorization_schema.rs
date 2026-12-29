@@ -1,6 +1,6 @@
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::json;
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. WORKFLOW AUTHORIZATION & COORDINATION ENGINE DOMAIN TYPES
@@ -48,8 +48,8 @@ impl WorkflowAuthorizationValidator {
         if let Some(bounds) = value.get("temporal_bounds") {
             let expires_str = bounds.get("expires_at").and_then(|v| v.as_str());
             if let Some(exp) = expires_str {
-                if let Ok(e_dt) = DateTime::parse_from_rfc3339(exp) {
-                    if e_dt < Utc::now() {
+                if let Ok(e_dt) = Stamp::parse_from_rfc3339(exp) {
+                    if e_dt < Stamp::now() {
                         return Err("Workflow authorization expired".into());
                     }
                 }
@@ -132,8 +132,8 @@ mod workflow_authorization_tests {
     use super::*;
 
     fn get_valid_workflow_authorization() -> serde_json::Value {
-        let future_exp = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let future_exp = (Stamp::now().checked_add_seconds(3600).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
 
         json!({
             "schema_version": "REPOSITORY_GOVERNANCE_WORKFLOW_AUTHORIZATION-v1",
@@ -214,8 +214,8 @@ mod workflow_authorization_tests {
     #[test]
     fn tc_workflow_auth_007_expired_coordination_lease_rejected() {
         let mut auth = get_valid_workflow_authorization();
-        let past_exp = (Utc::now() - chrono::Duration::minutes(15)).to_rfc3339();
-        let past_iss = (Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let past_exp = (Stamp::now().checked_add_seconds(-900).unwrap()).to_rfc3339();
+        let past_iss = (Stamp::now().checked_add_seconds(-3600).unwrap()).to_rfc3339();
         auth["temporal_bounds"]["issued_at"] = json!(past_iss);
         auth["temporal_bounds"]["expires_at"] = json!(past_exp);
 

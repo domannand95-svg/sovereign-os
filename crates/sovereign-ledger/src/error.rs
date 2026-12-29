@@ -8,12 +8,31 @@ pub enum LedgerError {
     InvalidChecksum,
     LsnSequenceGap,
     SegmentCorrupted,
+    /// Snapshot input budget, live storage or allocation was refused.
+    SnapshotResourceRefused,
+    /// Discovery found more than 2,048 envelope-valid snapshot candidates.
+    SnapshotCandidateLimitReached,
+    /// Snapshot list storage or exact list-related accounting was refused.
+    ///
+    /// This includes checked arithmetic failure, allowance exhaustion, allocation
+    /// failure, unexpected capacity and diagnostic-counter overflow. The error
+    /// alone does not establish physical memory exhaustion.
+    SnapshotListStorageRefused,
+    /// Segment reader configuration, reservation or allocation was refused.
+    SegmentResourceRefused,
     StorageExhausted,
     UnsupportedVersion,
     WriteViolation,
     /// A canonical record was published, but its directory durability could not be proven.
     CommitAmbiguous,
     LsnOverflow,
+    /// The trusted history holds commitments for whole records that the segments do not have.
+    ///
+    /// Reported at startup. It means loss or rollback, a ledger folder that is not mounted, or
+    /// a writer that is still running. It is not crash residue where directories can be
+    /// synchronized, because a record is made durable before its commitment is written. The
+    /// standard library offers no such synchronization on Windows.
+    CommittedHistoryMissing,
 }
 
 impl fmt::Display for LedgerError {
@@ -21,7 +40,15 @@ impl fmt::Display for LedgerError {
         match self {
             LedgerError::InvalidChecksum => f.write_str("ledger checksum validation failed"),
             LedgerError::LsnSequenceGap => f.write_str("ledger LSN sequence gap detected"),
+            LedgerError::SnapshotResourceRefused => f.write_str("snapshot resource refused"),
+            LedgerError::SnapshotCandidateLimitReached => {
+                f.write_str("snapshot candidate limit reached")
+            }
+            LedgerError::SnapshotListStorageRefused => f.write_str("snapshot list storage refused"),
             LedgerError::SegmentCorrupted => f.write_str("ledger segment corruption detected"),
+            LedgerError::SegmentResourceRefused => {
+                f.write_str("ledger segment buffer resources refused")
+            }
             LedgerError::StorageExhausted => f.write_str("ledger storage exhausted"),
             LedgerError::UnsupportedVersion => f.write_str("unsupported ledger format version"),
             LedgerError::WriteViolation => f.write_str("ledger write violation"),
@@ -29,6 +56,9 @@ impl fmt::Display for LedgerError {
                 f.write_str("ledger commit outcome is ambiguous; restart required")
             }
             LedgerError::LsnOverflow => f.write_str("ledger LSN overflow"),
+            LedgerError::CommittedHistoryMissing => {
+                f.write_str("committed ledger records are missing; possible rollback")
+            }
         }
     }
 }

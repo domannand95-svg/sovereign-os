@@ -667,7 +667,8 @@ fn temporal_validation_replays_deterministically_without_mutation() {
 }
 #[test]
 fn unresolved_capability_reference_maps_to_forbidden() {
-    let graph = RegistryGraph::default();
+    let graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
     let unresolved = Caid([0xD1; 32]);
 
     let production_result = validate_capability_reference(&graph, &unresolved);
@@ -685,7 +686,8 @@ fn unresolved_capability_reference_maps_to_forbidden() {
 
 #[test]
 fn named_scope_without_governed_references_maps_to_approved() {
-    let graph = RegistryGraph::default();
+    let graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
     let issuer = IdentityRecord::new(IdentityKind::Agent, b"a05b:ref-issuer".to_vec()).unwrap();
     let subject = IdentityRecord::new(IdentityKind::Tool, b"a05b:ref-subject".to_vec()).unwrap();
@@ -704,7 +706,8 @@ fn named_scope_without_governed_references_maps_to_approved() {
 
 #[test]
 fn unresolved_exact_object_reference_maps_to_forbidden() {
-    let graph = RegistryGraph::default();
+    let graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
     let unresolved = Caid([0xD2; 32]);
 
     let mut bytes = Vec::new();
@@ -746,7 +749,8 @@ fn unresolved_exact_object_reference_maps_to_forbidden() {
 
 #[test]
 fn reference_validation_replays_without_graph_mutation() {
-    let graph = RegistryGraph::default();
+    let graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
     let unresolved = Caid([0xD3; 32]);
 
     let first = map_validation_result(validate_capability_reference(&graph, &unresolved));
@@ -1041,7 +1045,8 @@ fn a05b_circ_007_nonexistent_subject_identity_is_forbidden() {
 
 #[test]
 fn a05b_circ_008_unresolved_exact_target_is_forbidden() {
-    let graph = RegistryGraph::default();
+    let graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
     let unresolved_target = Caid([0xD8; 32]);
 
     let mut bytes = Vec::new();

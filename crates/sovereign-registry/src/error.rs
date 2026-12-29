@@ -3,7 +3,17 @@ use std::error::Error;
 use std::fmt;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum RegistryLimitKind {
+    Nodes,
+    Edges,
+    Depth,
+    InsertionWork,
+    LineageWork,
+    RebuildWork,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum RegistryError {
+    LimitExceeded(RegistryLimitKind),
     DuplicateEntity,
     UnresolvedReference,
     MissingProvenance,
@@ -52,6 +62,7 @@ pub enum RegistryError {
 impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+ Self::LimitExceeded(kind)=>write!(f,"Registry limit exceeded: {kind:?}"),
             Self::DuplicateEntity => {
                 write!(f, "Registry Error: Duplicate entity identifier detected.")
             }

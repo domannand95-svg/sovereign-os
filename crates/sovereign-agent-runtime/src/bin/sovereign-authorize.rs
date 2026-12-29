@@ -5,6 +5,7 @@ use sovereign_agent_runtime::capability::{
     derive_request_id, CapabilityRequest, CapabilityScope, CapabilityType, EvaluationResult,
     PolicyAuthority, RequestId, RequestStatus,
 };
+use sovereign_agent_runtime::clock::Stamp;
 use sovereign_agent_runtime::execution::CapabilityRegistry;
 use sovereign_agent_runtime::identity::{
     derive_identity_id, AgentClass, AgentIdentity, AgentIdentityStatus, Digest as IdentityDigest,
@@ -17,7 +18,11 @@ use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Proposal {
+    source_path: Option<String>,
+    source_sha256: Option<String>,
+    staging_root: Option<String>,
     operation: String,
     target: String,
     report_sha256: String,
@@ -44,7 +49,13 @@ struct Receipt {
 }
 
 fn receipt_payload(receipt: &Receipt) -> Vec<u8> {
-    let mut value = b"SOVEREIGN_AUTHORIZATION_RECEIPT_V3".to_vec();
+    let mut value = if receipt.contract_version == V4 {
+        let mut bytes = b"SOVEREIGN_AUTHORIZATION_RECEIPT_V4".to_vec();
+        bytes.push(u8::from(receipt.authorized));
+        bytes
+    } else {
+        b"SOVEREIGN_AUTHORIZATION_RECEIPT_V3".to_vec()
+    };
     for field in [
         receipt.grant_id.as_str(),
         receipt.proposal_sha256.as_str(),
@@ -148,6 +159,79 @@ fn configured_requester_identity(
     ))
 }
 
+const V4: &str = "sovereign.authorization.receipt.v4";
+
+fn plain_path(path: &Path, directory: bool) -> bool {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return false;
+    }
+    for ancestor in path.ancestors() {
+        let Ok(meta) = fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                return false;
+            }
+        }
+        let expected_type = if ancestor == path && !directory {
+            meta.is_file()
+        } else {
+            meta.is_dir()
+        };
+        if meta.file_type().is_symlink() || !expected_type {
+            return false;
+        }
+    }
+    true
+}
+
+// These pins come from trusted operator configuration, never from the submitted plan.
+// Workbench validates the full plan ID and hashes the actual bytes before publication.
+fn permits_stage(proposal: &Proposal, root: &str) -> bool {
+    let (Ok(source), Ok(digest), Ok(plan_id)) = (
+        env::var("SOVEREIGN_STAGE_SOURCE"),
+        env::var("SOVEREIGN_STAGE_SOURCE_SHA256"),
+        env::var("SOVEREIGN_STAGE_PLAN_ID"),
+    ) else {
+        return false;
+    };
+    if proposal.source_path.as_deref() != Some(source.as_str())
+        || proposal.source_sha256.as_deref() != Some(digest.as_str())
+        || proposal.staging_root.as_deref() != Some(root)
+        || proposal.report_sha256 != plan_id
+        || record_id(&digest).is_err()
+    {
+        return false;
+    }
+    let source = Path::new(&source);
+    let root = Path::new(root);
+    let Some(name) = source.file_name() else {
+        return false;
+    };
+    let directory = root.join(plan_id);
+    let target = directory.join(name);
+    if target.to_str() != Some(proposal.target.as_str())
+        || !plain_path(root, true)
+        || !plain_path(source, false)
+    {
+        return false;
+    }
+    match proposal.operation.as_str() {
+        "stage_copy" => {
+            matches!(fs::symlink_metadata(directory), Err(e) if e.kind()==io::ErrorKind::NotFound)
+        }
+        "rollback_stage_copy" => plain_path(&target, false),
+        _ => false,
+    }
+}
+
 fn authorize(raw: &[u8]) -> Result<Receipt, String> {
     let proposal: Proposal = serde_json::from_slice(raw).map_err(|_| "malformed proposal")?;
     if proposal.report_sha256.len() != 64
@@ -172,13 +256,25 @@ fn authorize(raw: &[u8]) -> Result<Receipt, String> {
         .map(str::trim)
         .filter(|item| !item.is_empty())
         .collect();
-    if !allowed.contains(&proposal.operation.as_str()) {
-        return Err("operation denied by policy".into());
-    }
     let allowed_root = env::var("SOVEREIGN_ALLOWED_ROOT").map_err(|_| "allowed root missing")?;
-    if !safe_target(&proposal.target, Path::new(&allowed_root)) {
-        return Err("target outside allowed root".into());
-    }
+    let staging = matches!(
+        proposal.operation.as_str(),
+        "stage_copy" | "rollback_stage_copy"
+    );
+    let permitted = allowed.contains(&proposal.operation.as_str());
+    let approved = if staging {
+        permitted && permits_stage(&proposal, &allowed_root)
+    } else {
+        if !permitted
+            || proposal.source_path.is_some()
+            || proposal.source_sha256.is_some()
+            || proposal.staging_root.is_some()
+            || !safe_target(&proposal.target, Path::new(&allowed_root))
+        {
+            return Err("operation or target denied by policy".into());
+        }
+        true
+    };
     let seed = policy_seed()?;
     let policy_id =
         env::var("SOVEREIGN_POLICY_ID").unwrap_or_else(|_| "local-workbench-policy-v1".into());
@@ -199,9 +295,12 @@ fn authorize(raw: &[u8]) -> Result<Receipt, String> {
     }
     let proposal_digest = Sha256::digest(raw);
     let proposal_sha256 = hex::encode(proposal_digest);
-    let issued = chrono::Utc::now();
+    let issued = Stamp::now();
     let issued_at = issued.to_rfc3339();
-    let expires_at = (issued + chrono::Duration::seconds(ttl_seconds)).to_rfc3339();
+    let expires_at = issued
+        .checked_add_seconds(ttl_seconds)
+        .ok_or("grant expiry out of range")?
+        .to_rfc3339();
     let signing_key = SigningKey::from_bytes(&seed);
     let authority = PolicyAuthority::from_seed(policy_id.clone(), seed);
     let capability_type = CapabilityType::Write;
@@ -227,34 +326,43 @@ fn authorize(raw: &[u8]) -> Result<Receipt, String> {
         &request.requested_scope,
         &request.created_at,
     );
-    let evaluation = authority.evaluate(
-        &request,
-        EvaluationResult::Approved {
-            scope,
-            expires_at: expires_at.clone(),
-        },
-        issued_at.clone(),
-    );
-    let identity = AgentIdentity {
-        schema_version: SchemaVersion("AGENT_IDENTITY-v1".into()),
-        identity_id: requester_id.clone(),
-        public_key_digest: digest,
-        agent_class: AgentClass::HumanOperator,
-        created_at: ReplayTimestamp(issued_at.clone()),
-        governing_policy,
-        status: AgentIdentityStatus::Active,
+    let grant_id = if approved {
+        let evaluation = authority.evaluate(
+            &request,
+            EvaluationResult::Approved {
+                scope,
+                expires_at: expires_at.clone(),
+            },
+            issued_at.clone(),
+        );
+        let identity = AgentIdentity {
+            schema_version: SchemaVersion("AGENT_IDENTITY-v1".into()),
+            identity_id: requester_id.clone(),
+            public_key_digest: digest,
+            agent_class: AgentClass::HumanOperator,
+            created_at: ReplayTimestamp(issued_at.clone()),
+            governing_policy,
+            status: AgentIdentityStatus::Active,
+        };
+        let mut registry = CapabilityRegistry::new(policy_id.clone(), authority.verifying_key());
+        registry
+            .register_identity(identity)
+            .map_err(|_| "requester identity registration failed")?;
+        registry
+            .admit(&request, &evaluation, &issued_at)
+            .map_err(|_| "capability registry denied grant")?
+            .0
+    } else {
+        // A denial has no grant and never enters the capability registry.
+        String::new()
     };
-    let mut registry = CapabilityRegistry::new(policy_id.clone(), authority.verifying_key());
-    registry
-        .register_identity(identity)
-        .map_err(|_| "requester identity registration failed")?;
-    let grant_id = registry
-        .admit(&request, &evaluation, &issued_at)
-        .map_err(|_| "capability registry denied grant")?
-        .0;
     let mut receipt = Receipt {
-        contract_version: "sovereign.authorization.receipt.v3",
-        authorized: true,
+        contract_version: if staging {
+            V4
+        } else {
+            "sovereign.authorization.receipt.v3"
+        },
+        authorized: approved,
         grant_id,
         proposal_sha256,
         operation: proposal.operation,
@@ -292,14 +400,25 @@ fn main() {
         }
     }
     let mut raw = Vec::new();
-    if io::stdin().read_to_end(&mut raw).is_err() {
+    const MAX_PROPOSAL: u64 = 64 * 1024;
+    if io::stdin()
+        .take(MAX_PROPOSAL + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() as u64 > MAX_PROPOSAL
+    {
         std::process::exit(3);
     }
     match authorize(&raw) {
-        Ok(receipt) => println!(
-            "{}",
-            serde_json::to_string(&receipt).expect("receipt serialization")
-        ),
+        Ok(receipt) => {
+            println!(
+                "{}",
+                serde_json::to_string(&receipt).expect("receipt serialization")
+            );
+            if !receipt.authorized {
+                std::process::exit(2);
+            }
+        }
         Err(error) => {
             eprintln!("authorization denied: {error}");
             std::process::exit(2);
@@ -310,6 +429,37 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decision_and_version_have_distinct_signing_bytes() {
+        let mut receipt = Receipt {
+            contract_version: V4,
+            authorized: false,
+            grant_id: String::new(),
+            proposal_sha256: "01".repeat(32),
+            operation: "stage_copy".into(),
+            target: "synthetic".into(),
+            policy_id: "local".into(),
+            requester_identity: "tester".into(),
+            capability_request_id: "ab".repeat(32),
+            authorization_nonce: "cd".repeat(32),
+            issued_at: "start".into(),
+            expires_at: "end".into(),
+            verifying_key: String::new(),
+            signature: String::new(),
+        };
+        let denial = receipt_payload(&receipt);
+        receipt.authorized = true;
+        let approval = receipt_payload(&receipt);
+        assert_ne!(approval, denial);
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let signature = key.sign(&denial);
+        assert!(key.verifying_key().verify(&approval, &signature).is_err());
+        receipt.contract_version = "sovereign.authorization.receipt.v3";
+        let legacy = receipt_payload(&receipt);
+        assert_ne!(legacy, denial);
+        assert_ne!(legacy, approval);
+    }
 
     #[test]
     fn target_traversal_is_denied() {

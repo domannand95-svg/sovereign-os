@@ -1,4 +1,4 @@
-﻿use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -192,9 +192,7 @@ impl LocalOpenAiCompatibleBackend {
                 "Local inference server returned an error: {error}"
             ))
         })?;
-        let value: serde_json::Value = response
-            .json()
-            .map_err(|error| AgentBackendError::MalformedResponse(error.to_string()))?;
+        let value = bounded_model_json(response)?;
         value
             .pointer("/choices/0/message/content")
             .and_then(serde_json::Value::as_str)
@@ -224,3 +222,27 @@ pub use external::ExternalApiBackend;
 
 pub mod provider;
 pub use provider::{ProviderAdapter, ProviderAdapterRegistry, ProviderRegistration};
+
+fn bounded_model_json(reader: impl std::io::Read) -> Result<serde_json::Value, AgentBackendError> {
+    use std::io::Read;
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    reader
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| AgentBackendError::MalformedResponse(e.to_string()))?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(AgentBackendError::MalformedResponse(
+            "Response size limit".into(),
+        ));
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|error| AgentBackendError::MalformedResponse(error.to_string()))
+}
+
+#[test]
+fn model_output_is_bounded_before_parsing() {
+    assert!(bounded_model_json(&b"{}"[..]).is_ok());
+    assert!(matches!(bounded_model_json(std::io::repeat(b' ')),
+        Err(AgentBackendError::MalformedResponse(message)) if message == "Response size limit"));
+}

@@ -16,7 +16,7 @@ use sovereign_ledger::{
     LedgerError, Lsn, ReplayIterator, RestorationError, RestorationOutcome,
 };
 use sovereign_policy::{DirectivePolicy, DirectiveRequest, PolicyDecision, PolicyDenial};
-use sovereign_registry::{RegistryError, RegistryGraph, RegistryLedgerSync};
+use sovereign_registry::{RegistryError, RegistryGraph, RegistryLedgerSync, RegistryLimits};
 
 /// A successfully booted single-node engine.
 pub struct SovereignEngine {
@@ -29,14 +29,18 @@ pub struct SovereignEngine {
 
 impl SovereignEngine {
     /// Restores authoritative state and rebuilds all derived runtime projections.
-    pub fn boot<M>(config: &LedgerConfig, mapper: M) -> Result<Self, EngineBootError<M::Error>>
+    pub fn boot<M>(
+        config: &LedgerConfig,
+        mapper: M,
+        limits: RegistryLimits,
+    ) -> Result<Self, EngineBootError<M::Error>>
     where
         M: LedgerEventMapper,
     {
         let restoration = initialize_from_snapshot_or_replay(config, mapper)
             .map_err(EngineBootError::Restoration)?;
         let (registry, projected_final_lsn) =
-            rebuild_registry::<M::Error>(config, restoration.final_lsn)?;
+            rebuild_registry::<M::Error>(config, restoration.final_lsn, limits)?;
 
         if projected_final_lsn != restoration.final_lsn {
             return Err(EngineBootError::ProjectionTailMismatch {
@@ -231,14 +235,15 @@ impl<MapperError> Error for EngineBootError<MapperError> where MapperError: Erro
 fn rebuild_registry<MapperError>(
     config: &LedgerConfig,
     expected_final_lsn: Option<Lsn>,
+    limits: RegistryLimits,
 ) -> Result<(RegistryGraph, Option<Lsn>), EngineBootError<MapperError>> {
-    let mut graph = RegistryGraph::new();
+    let mut graph = RegistryGraph::new(limits);
     if expected_final_lsn.is_none() {
         return Ok((graph, None));
     }
 
     let mut replay =
-        ReplayIterator::bootstrap(config.clone(), Lsn(0)).map_err(EngineBootError::Ledger)?;
+        ReplayIterator::bootstrap_canonical(config.clone()).map_err(EngineBootError::Ledger)?;
     let mut projected_final_lsn = None;
 
     while let Some(record_result) = replay.next_record() {
@@ -250,6 +255,9 @@ fn rebuild_registry<MapperError>(
 
     Ok((graph, projected_final_lsn))
 }
+
+#[cfg(test)]
+mod canonical_checks;
 
 #[cfg(test)]
 mod tests {
@@ -312,9 +320,174 @@ mod tests {
     }
 
     #[test]
+    fn os5_sv13_real_first_read_exhaustion_blocks_boot() {
+        use sovereign_ledger::{snapshot_candidates_descending, RejectionReason};
+        let cfg = config("sv13");
+        let node =
+            RegistryNode::new(RegistryNodeType::Capability, b"inert".to_vec(), vec![]).unwrap();
+        let mut writer = LedgerAppendEngine::bootstrap(cfg.clone()).unwrap();
+        writer
+            .append(
+                EventType::RegistryMutation,
+                &RegistryLedgerSync::serialize_node(&node),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        assert_eq!(
+            sovereign_ledger::discover_ledger_tail(&cfg)
+                .unwrap()
+                .tail_lsn,
+            Some(Lsn(0))
+        );
+        // Embedded zero LSN disagrees with each filename. No second read is needed.
+        for n in 1..=2 {
+            fs::File::create(cfg.storage_root.join(format!("{n:016x}.snap")))
+                .unwrap()
+                .set_len(64 * 1024 * 1024)
+                .unwrap();
+        }
+        let before = snapshot_candidates_descending(&cfg).unwrap();
+        assert!(before.candidates.is_empty());
+        assert_eq!(before.rejected.len(), 2);
+        assert!(before
+            .rejected
+            .iter()
+            .all(|r| r.reason == RejectionReason::FilenameMismatch));
+        assert!(SovereignEngine::boot(
+            &cfg,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap()
+        )
+        .unwrap()
+        .registry()
+        .contains(&node.caid()));
+        fs::write(cfg.storage_root.join("0000000000000003.snap"), [0; 8]).unwrap();
+        assert_eq!(
+            snapshot_candidates_descending(&cfg),
+            Err(LedgerError::SnapshotResourceRefused)
+        );
+        assert!(matches!(
+            initialize_from_snapshot_or_replay(&cfg, LsnMapper),
+            Err(RestorationError::Ledger(
+                LedgerError::SnapshotResourceRefused
+            ))
+        ));
+        assert!(matches!(
+            SovereignEngine::boot(
+                &cfg,
+                LsnMapper,
+                sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap()
+            ),
+            Err(EngineBootError::Restoration(RestorationError::Ledger(
+                LedgerError::SnapshotResourceRefused
+            )))
+        ));
+        fs::remove_dir_all(&cfg.storage_root).unwrap();
+        fs::remove_file(cfg.storage_root.with_extension("trusted-history")).unwrap();
+    }
+    #[test]
+    fn os5_v10_directive_configuration_refusal() {
+        let cfg = config("os5_v10");
+        let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
+        let mut engine = SovereignEngine::boot(
+            &cfg,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
+        let first =
+            RegistryNode::new(RegistryNodeType::Capability, b"one".to_vec(), vec![]).unwrap();
+        let second =
+            RegistryNode::new(RegistryNodeType::Capability, b"two".to_vec(), vec![]).unwrap();
+        let payload = RegistryLedgerSync::serialize_node(&second);
+        engine
+            .submit_directive(
+                &policy,
+                &LsnMapper,
+                EventType::RegistryMutation,
+                &RegistryLedgerSync::serialize_node(&first),
+            )
+            .unwrap();
+        let root = sovereign_ledger::compute_state_root(engine.state());
+        let before = sovereign_ledger::discover_ledger_tail(&cfg).unwrap();
+        assert_eq!(before.tail_lsn, Some(Lsn(0)));
+
+        engine.config.max_segment_size = isize::MAX as usize + 1;
+        assert_eq!(
+            engine
+                .submit_directive(&policy, &LsnMapper, EventType::RegistryMutation, &payload)
+                .unwrap_err(),
+            DirectiveError::Ledger(LedgerError::SegmentResourceRefused)
+        );
+        assert_eq!(
+            sovereign_ledger::discover_ledger_tail(&cfg).unwrap(),
+            before
+        );
+        assert_eq!(engine.final_lsn(), before.tail_lsn);
+        assert_eq!(sovereign_ledger::compute_state_root(engine.state()), root);
+        assert!(engine.registry().contains(&first.caid()));
+        assert!(!engine.registry().contains(&second.caid()));
+        assert!(!engine.requires_restart);
+
+        engine.config.max_segment_size = cfg.max_segment_size;
+        assert_eq!(
+            engine
+                .submit_directive(&policy, &LsnMapper, EventType::RegistryMutation, &payload)
+                .unwrap()
+                .lsn,
+            Lsn(1)
+        );
+        fs::remove_dir_all(&cfg.storage_root).unwrap();
+        fs::remove_file(cfg.storage_root.with_extension("trusted-history")).unwrap();
+    }
+
+    #[test]
+    fn os5_v11_registry_configuration_refusal() {
+        let mut cfg = config("os5_v11");
+        let node =
+            RegistryNode::new(RegistryNodeType::Capability, b"registry".to_vec(), vec![]).unwrap();
+        let mut writer = LedgerAppendEngine::bootstrap(cfg.clone()).unwrap();
+        writer
+            .append(
+                EventType::RegistryMutation,
+                &RegistryLedgerSync::serialize_node(&node),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        let restored = initialize_from_snapshot_or_replay(&cfg, LsnMapper).unwrap();
+        assert_eq!(restored.final_lsn, Some(Lsn(0)));
+        assert!(rebuild_registry::<MappingError>(
+            &cfg,
+            restored.final_lsn,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap()
+        )
+        .unwrap()
+        .0
+        .contains(&node.caid()));
+        cfg.max_segment_size = isize::MAX as usize + 1;
+        assert!(matches!(
+            rebuild_registry::<MappingError>(
+                &cfg,
+                restored.final_lsn,
+                sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap()
+            ),
+            Err(EngineBootError::Ledger(LedgerError::SegmentResourceRefused))
+        ));
+        fs::remove_dir_all(&cfg.storage_root).unwrap();
+        fs::remove_file(cfg.storage_root.with_extension("trusted-history")).unwrap();
+    }
+
+    #[test]
     fn empty_storage_boots_empty_engine() {
         let config = config("empty");
-        let engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
 
         assert_eq!(engine.final_lsn(), None);
         assert!(engine.registry().is_empty());
@@ -343,7 +516,12 @@ mod tests {
         );
         append.flush().unwrap();
 
-        let engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
 
         assert_eq!(engine.final_lsn(), Some(Lsn(0)));
         assert!(engine.registry().contains(&caid));
@@ -362,7 +540,11 @@ mod tests {
             .unwrap();
         append.flush().unwrap();
 
-        let error = match SovereignEngine::boot(&config, LsnMapper) {
+        let error = match SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        ) {
             Err(error) => error,
             Ok(_) => panic!("malformed registry projection unexpectedly booted"),
         };
@@ -385,7 +567,12 @@ mod tests {
         let caid = node.caid();
         let payload = RegistryLedgerSync::serialize_node(&node);
         let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
 
         let receipt = engine
             .submit_directive(&policy, &LsnMapper, EventType::RegistryMutation, &payload)
@@ -396,7 +583,12 @@ mod tests {
         let live_root = sovereign_ledger::compute_state_root(engine.state());
 
         drop(engine);
-        let restarted = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let restarted = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         assert_eq!(restarted.final_lsn(), Some(Lsn(0)));
         assert!(restarted.registry().contains(&caid));
         assert_eq!(
@@ -417,7 +609,12 @@ mod tests {
         .unwrap();
         let payload = RegistryLedgerSync::serialize_node(&node);
         let policy = EventTypeAllowlist::denies_all();
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
 
         let error = engine
@@ -440,7 +637,12 @@ mod tests {
     fn malformed_registry_directive_fails_preflight_without_persistence() {
         let config = config("directive_malformed");
         let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
 
         let error = engine
@@ -478,7 +680,12 @@ mod tests {
         .unwrap();
         let payload = RegistryLedgerSync::serialize_node(&node);
         let policy = EventTypeAllowlist::new(&[EventType::RegistryMutation]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
 
         let error = engine
@@ -509,7 +716,12 @@ mod tests {
     fn oversized_state_write_fails_before_persistence() {
         let config = config("directive_oversized_state");
         let policy = EventTypeAllowlist::new(&[EventType::KernelDirective]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
         let oversized = vec![0xA5_u8; STATE_SLOT_CAPACITY + 1];
 
@@ -538,7 +750,12 @@ mod tests {
     fn ambiguous_append_poison_blocks_further_directives_until_restart() {
         let config = config("directive_ambiguous_append");
         let policy = EventTypeAllowlist::new(&[EventType::KernelDirective]);
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         let before = sovereign_ledger::compute_state_root(engine.state());
 
         assert_eq!(
@@ -567,5 +784,205 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&config.storage_root);
+    }
+
+    mod snapshot_list_tests {
+        use super::super::*;
+        use sovereign_core_asm::state::StateCoordinate;
+        use sovereign_ledger::domain_integration::MappedLedgerWrite;
+        use sovereign_registry::{RegistryNode, RegistryNodeType};
+        use std::fs;
+
+        #[derive(Clone, Copy)]
+        struct Mapper;
+        impl LedgerEventMapper for Mapper {
+            type Error = std::convert::Infallible;
+            fn map<'p>(
+                &self,
+                event: &EventRecord<'p>,
+            ) -> Result<MappedLedgerWrite<'p>, Self::Error> {
+                let slot = StateCoordinate::new(event.lsn.get() as u32).unwrap();
+                Ok(MappedLedgerWrite::new(slot, event.payload))
+            }
+        }
+
+        /// A ledger holding one inert registry node, removed on drop.
+        struct Dir(LedgerConfig);
+        impl Dir {
+            fn new(name: &str) -> Self {
+                let name = format!("os5_bv_engine_{name}_{}", std::process::id());
+                let root = std::env::temp_dir().join(name);
+                let _ = fs::remove_dir_all(&root);
+                let dir = Self(LedgerConfig::new(root));
+                let node =
+                    RegistryNode::new(RegistryNodeType::Capability, b"inert".to_vec(), vec![])
+                        .unwrap();
+                let mut writer = LedgerAppendEngine::bootstrap(dir.0.clone()).unwrap();
+                let payload = RegistryLedgerSync::serialize_node(&node);
+                writer
+                    .append(EventType::RegistryMutation, &payload)
+                    .unwrap();
+                writer.flush().unwrap();
+                dir
+            }
+            fn put(&self, name: &str, bytes: &[u8]) {
+                fs::write(self.0.storage_root.join(name), bytes).unwrap();
+            }
+            fn boot(&self) -> Result<SovereignEngine, EngineBootError<std::convert::Infallible>> {
+                SovereignEngine::boot(
+                    &self.0,
+                    Mapper,
+                    sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+                )
+            }
+        }
+        impl Drop for Dir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0.storage_root);
+                let _ = fs::remove_file(self.0.storage_root.with_extension("trusted-history"));
+            }
+        }
+
+        fn assert_refused(dir: &Dir, error: LedgerError, text: &str) {
+            let refused = dir.boot().err().unwrap();
+            let expected = EngineBootError::Restoration(RestorationError::Ledger(error));
+            assert_eq!(refused, expected);
+            assert_eq!(refused.to_string(), text);
+        }
+
+        #[test]
+        fn os5_bv22a_candidate_limit_blocks_boot() {
+            let dir = Dir::new("22a");
+            for lsn in 1..=2_049_u64 {
+                // Zero-payload legacy envelope: LSN, root, length, CRC32C.
+                let mut bytes = lsn.to_be_bytes().to_vec();
+                bytes.extend([0; 36]);
+                bytes.extend(sovereign_ledger::crc32c(&bytes).to_be_bytes());
+                dir.put(&format!("{lsn:016x}.snap"), &bytes);
+            }
+            assert_refused(
+                &dir,
+                LedgerError::SnapshotCandidateLimitReached,
+                "state restoration failed: ledger error: snapshot candidate limit reached",
+            );
+            let extra = dir.0.storage_root.join(format!("{:016x}.snap", 2_049));
+            fs::remove_file(extra).unwrap();
+            let engine = dir.boot().unwrap();
+            let validation = &engine.restoration().diagnostics.validation;
+            assert_eq!(validation.envelope_valid, 2_048);
+            assert_eq!(validation.rejections.len(), 2_048);
+        }
+
+        #[test]
+        fn os5_bv22a_slice_a_refusal_keeps_its_text() {
+            let dir = Dir::new("22s");
+            for n in 1..=2 {
+                let name = format!("{n:016x}.snap");
+                let file = fs::File::create(dir.0.storage_root.join(name)).unwrap();
+                file.set_len(64 * 1024 * 1024).unwrap();
+            }
+            dir.put("0000000000000003.snap", &[0; 8]);
+            assert_refused(
+                &dir,
+                LedgerError::SnapshotResourceRefused,
+                "state restoration failed: ledger error: snapshot resource refused",
+            );
+        }
+
+        /// A constructed display check. It is not an end-to-end storage failure.
+        #[test]
+        fn os5_bv22c_list_storage_refusal_display() {
+            let error: EngineBootError<std::convert::Infallible> = EngineBootError::Restoration(
+                RestorationError::Ledger(LedgerError::SnapshotListStorageRefused),
+            );
+            assert_eq!(
+                error.to_string(),
+                "state restoration failed: ledger error: snapshot list storage refused"
+            );
+        }
+
+        #[test]
+        fn os5_bv23_omitted_count_is_readable_after_boot() {
+            let dir = Dir::new("23");
+            for n in 0..2_053 {
+                dir.put(&format!("bad{n}.snap"), b"");
+            }
+            let engine = dir.boot().unwrap();
+            let validation = &engine.restoration().diagnostics.validation;
+            assert_eq!(validation.rejections.len(), 2_048);
+            assert_eq!(validation.rejections_omitted, 5);
+            assert_eq!(validation.filename_mismatch, 2_053);
+        }
+    }
+
+    #[test]
+    fn os7_r11_r12_r18_r20_r21_r24_live_and_restart() {
+        use sovereign_registry::{RegistryLimitKind::*, RegistryLimits};
+        let cfg = config("os7_live_replay");
+        let limits = RegistryLimits::new(2, 1, 1, 8, 9).unwrap();
+        let policy = EventTypeAllowlist::new(&[
+            EventType::RegistryMutation,
+            EventType::KernelDirective,
+            EventType::CapabilityPromotion,
+        ]);
+        let root = RegistryNode::new(RegistryNodeType::Actor, vec![1], vec![]).unwrap();
+        let child =
+            RegistryNode::new(RegistryNodeType::Capability, vec![2], vec![root.caid()]).unwrap();
+        let mut live = SovereignEngine::boot(&cfg, LsnMapper, limits).unwrap();
+        let payload = RegistryLedgerSync::serialize_node(&root);
+        live.submit_directive(&policy, &LsnMapper, EventType::RegistryMutation, &payload)
+            .unwrap();
+        live.submit_directive(&policy, &LsnMapper, EventType::KernelDirective, b"noop")
+            .unwrap();
+        live.submit_directive(
+            &policy,
+            &LsnMapper,
+            EventType::CapabilityPromotion,
+            &RegistryLedgerSync::serialize_node(&child),
+        )
+        .unwrap();
+        let state = sovereign_ledger::compute_state_root(live.state());
+        let tail = Some(Lsn(2));
+        let beyond = RegistryNode::new(RegistryNodeType::Actor, vec![3], vec![]).unwrap();
+        for (data, expected) in [
+            (vec![1], RegistryError::SchemaViolation),
+            (payload, RegistryError::DuplicateEntity),
+            (
+                RegistryLedgerSync::serialize_node(&beyond),
+                RegistryError::LimitExceeded(Nodes),
+            ),
+        ] {
+            assert!(
+                matches!(live.submit_directive(&policy,&LsnMapper,EventType::RegistryMutation,&data),Err(DirectiveError::Registry(e)) if e==expected)
+            );
+            assert_eq!(live.final_lsn(), tail);
+            assert_eq!(state, sovereign_ledger::compute_state_root(live.state()));
+            assert!(!live.registry().contains(&beyond.caid()));
+        }
+        let lineage = live.registry().resolve_lineage(&child.caid()).unwrap();
+        assert_eq!(lineage, vec![root.caid(), child.caid()]);
+        drop(live);
+        let replay = SovereignEngine::boot(&cfg, LsnMapper, limits).unwrap();
+        assert_eq!(replay.final_lsn(), tail);
+        assert_eq!(state, sovereign_ledger::compute_state_root(replay.state()));
+        assert_eq!(
+            lineage,
+            replay.registry().resolve_lineage(&child.caid()).unwrap()
+        );
+        println!("live/restart LSN 2 nodes 2 edges 1 depth 1 equal state and lineage");
+        drop(replay);
+        let reduced = RegistryLimits::new(2, 1, 1, 7, 9).unwrap();
+        assert!(matches!(
+            SovereignEngine::boot(&cfg, LsnMapper, reduced),
+            Err(EngineBootError::Registry(RegistryError::LimitExceeded(
+                InsertionWork
+            )))
+        ));
+        assert_eq!(
+            SovereignEngine::boot(&cfg, LsnMapper, limits)
+                .unwrap()
+                .final_lsn(),
+            tail
+        );
     }
 }

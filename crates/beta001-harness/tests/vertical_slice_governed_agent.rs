@@ -10,7 +10,7 @@
 //! 7. Inter-Node Wire Protocol Replication (SOVWIRE1) & Merkle Convergence (ADAM-014)
 //! 8. Independent Cold-Start Crash Recovery Invariance (ADAM-013)
 
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 use tempfile::tempdir;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -19,7 +19,7 @@ use beta001_harness::dispatch::{
     ExecutionReceiptStore, TerminalExecutionStatus, TransactionOrchestrator, WorkerError,
 };
 use beta001_harness::network::{
-    HandshakeController, HandshakePayload, StateReplicator, WireFrame, WireMessageType,
+    HandshakeController, HandshakePayload, WireFrame, WireMessageType,
     DEFAULT_MAX_WIRE_PAYLOAD_BYTES, HANDSHAKE_PROTOCOL_VERSION_V1,
 };
 use beta001_harness::service::admission::{ExecutionAdmissionGate, ProposalAdmissionGate};
@@ -88,7 +88,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
     // -------------------------------------------------------------------------
     // Phase 2: Ingress & Client Sanitization (ADAM-001)
     // -------------------------------------------------------------------------
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_agent_runner_01".to_string())
             .expect("Valid UserId"),
@@ -132,6 +132,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_quorum_leader".to_string(),
+        intended_caller: "orchestrator_daemon".to_string(),
         approval_level: ApprovalLevel::Peer,
         timestamp: "2026-08-24T03:00:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -153,6 +154,19 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
         signature: "caller_sig_verified".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = approval_receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let approval_receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature = support_scan::sign(
+        "execution-v1",
+        &(&exec_req, &approval_receipt, &signed_proposal),
+    );
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &approval_receipt)
         .expect("Execution admission failed");
@@ -178,6 +192,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
         prop_res,
         risk_ctx,
         approval_receipt,
+        exec_req,
         exec_res,
         vec![inf_record],
         now,
@@ -261,7 +276,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
     // -------------------------------------------------------------------------
     // Phase 9: Wire Protocol Replication to Replica (ADAM-014)
     // -------------------------------------------------------------------------
-    let wire_frame = StateReplicator::create_commit_wire_frame(1, &commit_payload);
+    let wire_frame = support_scan::signed_frame(1, &commit_payload);
 
     let mut network_buffer = Vec::new();
     wire_frame
@@ -273,8 +288,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
             .expect("Wire frame read failed");
     assert_eq!(decoded_frame.msg_type, WireMessageType::CommitFrame);
 
-    StateReplicator::ingest_replicated_frame(&replica_engine, &decoded_frame)
-        .expect("Replication ingest failed");
+    support_session::ingest(&replica_engine, &decoded_frame).expect("Replication ingest failed");
 
     // -------------------------------------------------------------------------
     // Phase 10: Multi-Node Convergence & Merkle Lineage Verification
@@ -342,3 +356,7 @@ fn test_vertical_slice_full_lifecycle_governed_agent_execution() {
         Some(b"ACTIVE".to_vec())
     );
 }
+
+mod support_scan;
+
+mod support_session;
