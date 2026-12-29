@@ -242,3 +242,9 @@ mod reconciliation;
 
 #[path = "os9_session.rs"]
 mod os9_session;
+
+#[path = "os4_pending_fault_tests.rs"]
+mod pending_faults;
+
+#[path = "os4_rejected_reservation_tests.rs"]
+mod rejected_reservation;

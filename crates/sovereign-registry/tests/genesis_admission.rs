@@ -2,7 +2,8 @@ use sovereign_registry::{ObjectClass, RegistryError, RegistryGraph, VersionedReg
 
 #[test]
 fn ordinary_v2_zero_parent_fails_missing_provenance() {
-    let mut graph = RegistryGraph::new();
+    let mut graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
     let node =
         VersionedRegistryNode::new(ObjectClass::Workflow, vec![], b"ordinary-v2-node".to_vec())
@@ -16,7 +17,8 @@ fn ordinary_v2_zero_parent_fails_missing_provenance() {
 
 #[test]
 fn genesis_with_parent_fails_invalid_genesis_provenance() {
-    let mut graph = RegistryGraph::new();
+    let mut graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
     let node = VersionedRegistryNode::new(
         ObjectClass::RegistryGenesis,
@@ -46,7 +48,10 @@ fn wrong_authorized_genesis_caid_fails_closed() {
     let config =
         sovereign_registry::RegistryBootstrapConfig::new(sovereign_registry::Caid(expected_bytes));
 
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     assert_eq!(
         graph.insert_versioned_node(node),
@@ -64,7 +69,10 @@ fn genesis_invalid_root_policy_marker_fails_malformed_payload() {
     .unwrap();
 
     let config = sovereign_registry::RegistryBootstrapConfig::new(node.caid());
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     assert_eq!(
         graph.insert_versioned_node(node),
@@ -82,7 +90,10 @@ fn genesis_trailing_byte_fails_malformed_payload() {
     .unwrap();
 
     let config = sovereign_registry::RegistryBootstrapConfig::new(node.caid());
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     assert_eq!(
         graph.insert_versioned_node(node),
@@ -100,7 +111,10 @@ fn genesis_invalid_utf8_fails_malformed_payload() {
     .unwrap();
 
     let config = sovereign_registry::RegistryBootstrapConfig::new(node.caid());
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     assert_eq!(
         graph.insert_versioned_node(node),
@@ -118,7 +132,10 @@ fn genesis_wrong_protocol_version_fails_malformed_payload() {
     .unwrap();
 
     let config = sovereign_registry::RegistryBootstrapConfig::new(node.caid());
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     assert_eq!(
         graph.insert_versioned_node(node),
@@ -136,7 +153,10 @@ fn genesis_truncated_payload_fails_malformed_payload() {
     .unwrap();
 
     let config = sovereign_registry::RegistryBootstrapConfig::new(node.caid());
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     assert_eq!(
         graph.insert_versioned_node(node),
@@ -158,7 +178,8 @@ fn canonical_genesis_payload_round_trip_is_byte_identical() {
 
 #[test]
 fn legacy_v1_zero_parent_remains_admissible() {
-    let mut graph = RegistryGraph::new();
+    let mut graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
     let node = sovereign_registry::RegistryNode::new(
         sovereign_registry::RegistryNodeType::Capability,
@@ -181,7 +202,10 @@ fn authorized_genesis_bootstraps_empty_v2_graph() {
 
     let caid = node.caid();
     let config = sovereign_registry::RegistryBootstrapConfig::new(caid);
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     assert_eq!(graph.insert_versioned_node(node), Ok(()));
     assert_eq!(
@@ -200,7 +224,10 @@ fn established_genesis_cannot_be_reestablished() {
     .unwrap();
 
     let config = sovereign_registry::RegistryBootstrapConfig::new(node.caid());
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     assert_eq!(graph.insert_versioned_node(node.clone()), Ok(()));
 
@@ -220,7 +247,10 @@ fn genesis_cannot_be_added_to_populated_graph() {
     .unwrap();
 
     let config = sovereign_registry::RegistryBootstrapConfig::new(genesis.caid());
-    let mut graph = RegistryGraph::new_v2_bootstrap(config);
+    let mut graph = RegistryGraph::new_v2_bootstrap(
+        config,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    );
 
     let legacy = sovereign_registry::RegistryNode::new(
         sovereign_registry::RegistryNodeType::Capability,
@@ -246,7 +276,8 @@ fn genesis_without_bootstrap_configuration_fails_closed() {
     )
     .unwrap();
 
-    let mut graph = RegistryGraph::new();
+    let mut graph =
+        RegistryGraph::new(sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
     assert_eq!(
         graph.insert_versioned_node(node),
