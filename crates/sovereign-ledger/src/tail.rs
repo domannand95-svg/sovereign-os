@@ -1,6 +1,6 @@
 //! Read-only discovery of the highest fully validated ledger LSN.
 
-use crate::scan::{enumerate_segments_strict, scan_segment_records};
+use crate::scan::{scan_segment_records, SegmentWalk};
 use crate::{LedgerConfig, LedgerError, Lsn};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,33 +11,35 @@ pub struct TailDiscovery {
 }
 
 pub fn discover_ledger_tail(config: &LedgerConfig) -> Result<TailDiscovery, LedgerError> {
-    let segments = enumerate_segments_strict(config)?;
+    crate::segment_buffer::allowance(config.max_segment_size)?;
+    let mut walk = SegmentWalk::census_or_empty(config)?;
+    let segments_scanned = walk.remaining();
     let mut tail_lsn: Option<Lsn> = None;
-    let mut records_validated = 0;
+    let mut records_validated = 0_usize;
 
-    for (index, (base_lsn, path)) in segments.iter().enumerate() {
+    while walk.remaining() != 0 {
         let expected_base = match tail_lsn {
             Some(previous) => previous.next()?,
             None => Lsn(0),
         };
-        if *base_lsn != expected_base {
-            return Err(LedgerError::LsnSequenceGap);
-        }
-
-        let (segment_tail, record_count) = scan_segment_records(path, config, *base_lsn)?;
-        if record_count == 0 {
-            if index + 1 != segments.len() {
-                return Err(LedgerError::SegmentCorrupted);
-            }
-        } else {
+        let path = walk.locate(config, expected_base)?;
+        let (segment_tail, record_count) = scan_segment_records(&path, config, expected_base)?;
+        drop(path);
+        if record_count != 0 {
             tail_lsn = segment_tail;
-            records_validated += record_count;
+            records_validated = records_validated
+                .checked_add(record_count)
+                .ok_or(LedgerError::SegmentResourceRefused)?;
         }
+        walk.finish_segment(record_count == 0)?;
     }
 
+    let committed =
+        u64::try_from(records_validated).map_err(|_| LedgerError::SegmentResourceRefused)?;
+    crate::witness::require_all_present(config, committed)?;
     Ok(TailDiscovery {
         tail_lsn,
-        segments_scanned: segments.len(),
+        segments_scanned,
         records_validated,
     })
 }
@@ -72,6 +74,10 @@ mod tests {
             };
             let mut encoded = [0_u8; 128];
             let written = record.encode_into(&mut encoded).unwrap();
+            let config = LedgerConfig::new(root.to_path_buf());
+            if crate::witness::require_count(&config, *lsn).is_ok() {
+                crate::witness::commit(&config, Lsn(*lsn), &encoded[..written]).unwrap();
+            }
             bytes.extend_from_slice(&encoded[..written]);
         }
         fs::write(&path, bytes).unwrap();

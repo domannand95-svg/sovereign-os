@@ -4,9 +4,8 @@
 //! strict sequence tick monotonicity, lineage verification, and replay rejection.
 
 use super::wire::{WireError, WireFrame, WireMessageType};
-use crate::storage::{
-    CommitRecordPayload, DurabilityAcknowledgement, EngineError, FrameError, StorageEngine,
-};
+use super::SessionError;
+use crate::storage::{CommitRecordPayload, EngineError, FrameError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplicationError {
@@ -19,6 +18,7 @@ pub enum ReplicationError {
         received_tick: u64,
     },
     InvalidMessageType(WireMessageType),
+    Session(SessionError),
     Engine(EngineError),
     Frame(FrameError),
     Wire(WireError),
@@ -68,6 +68,7 @@ impl std::fmt::Display for ReplicationError {
             Self::InvalidMessageType(t) => {
                 write!(f, "Invalid message type for state replication: {:?}", t)
             }
+            Self::Session(e) => write!(f, "Replication session refused: {e:?}"),
             Self::Engine(e) => write!(f, "Replication storage engine error: {}", e),
             Self::Frame(e) => write!(f, "Replication frame error: {}", e),
             Self::Wire(e) => write!(f, "Replication wire error: {}", e),
@@ -89,37 +90,23 @@ impl StateReplicator {
         WireFrame::new(WireMessageType::CommitFrame, sequence_tick, payload_bytes)
     }
 
-    /// Ingests an incoming WireFrame into the local replica StorageEngine with strict replay protection.
-    pub fn ingest_replicated_frame(
-        engine: &StorageEngine,
-        frame: &WireFrame,
-    ) -> Result<DurabilityAcknowledgement, ReplicationError> {
-        if frame.msg_type != WireMessageType::CommitFrame {
-            return Err(ReplicationError::InvalidMessageType(frame.msg_type));
-        }
-
-        let current_tick = engine.current_sequence_tick();
-
-        // 1. Replay Shield: Reject past or duplicate sequence ticks
-        if frame.sequence_tick <= current_tick {
-            return Err(ReplicationError::ReplayDetected {
-                current_tick,
-                attempted_tick: frame.sequence_tick,
-            });
-        }
-
-        // 2. Sequence Gap Shield: Must be strictly sequential
-        if frame.sequence_tick != current_tick + 1 {
-            return Err(ReplicationError::SequenceGapDetected {
-                expected_tick: current_tick + 1,
-                received_tick: frame.sequence_tick,
-            });
-        }
-
-        // 3. Decode payload & commit to replica storage engine
-        let payload = CommitRecordPayload::decode_canonical(frame.payload.as_slice())?;
-        let ack = engine.commit_record(frame.sequence_tick, payload)?;
-
-        Ok(ack)
+    /// Sign only with the primary key held outside the replica.
+    pub fn signed_commit(
+        cluster: &str,
+        key: &ed25519_dalek::SigningKey,
+        tick: u64,
+        payload: &CommitRecordPayload,
+    ) -> WireFrame {
+        use ed25519_dalek::Signer;
+        let body = payload.encode_canonical();
+        let mut message = b"replication-v1\0".to_vec();
+        serde_json::to_writer(
+            &mut message,
+            &(cluster, tick, blake3::hash(&body).to_hex().as_str()),
+        )
+        .expect("serializing primitive values");
+        let mut signed = key.sign(&message).to_bytes().to_vec();
+        signed.extend_from_slice(&body);
+        WireFrame::new(WireMessageType::CommitFrame, tick, signed)
     }
 }

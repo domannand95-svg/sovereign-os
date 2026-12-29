@@ -3,9 +3,9 @@
 //! A request expresses intent. Only a policy-approved, scope-preserving grant
 //! can authorize a later execution attempt.
 
+use crate::clock::Stamp;
 use crate::encoding::CanonicalHasher;
 use crate::identity::AgentIdentityId;
-use chrono::{DateTime, FixedOffset};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sovereign_audit::RecordId;
 use std::collections::HashSet;
@@ -357,8 +357,6 @@ fn scope_fields(hasher: &mut CanonicalHasher, scope: &CapabilityScope) {
     }
 }
 
-pub(crate) fn parse_timestamp(
-    timestamp: &str,
-) -> Result<DateTime<FixedOffset>, GrantValidationError> {
-    DateTime::parse_from_rfc3339(timestamp).map_err(|_| GrantValidationError::InvalidTimestamp)
+pub(crate) fn parse_timestamp(timestamp: &str) -> Result<Stamp, GrantValidationError> {
+    Stamp::parse_from_rfc3339(timestamp).map_err(|_| GrantValidationError::InvalidTimestamp)
 }

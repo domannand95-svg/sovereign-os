@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. CORE IDENTITY & DOMAIN MODELS
@@ -53,7 +53,7 @@ pub enum ExecutionObservation {
 pub struct AdapterExecutionObservation {
     pub execution_id: String,
     pub observation: ExecutionObservation,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 pub trait RemotePublicationAdapter {
@@ -88,7 +88,7 @@ pub enum ObservationState {
 pub struct IndependentPostObservation {
     pub observation_state: ObservationState,
     pub observed_oid: Option<String>,
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Stamp,
 }
 
 pub trait IndependentRemoteVerifier {
@@ -206,7 +206,7 @@ mod tests {
         IndependentPostObservation {
             observation_state: state,
             observed_oid: oid.map(|s| s.to_string()),
-            observed_at: Utc::now(),
+            observed_at: Stamp::now(),
         }
     }
 

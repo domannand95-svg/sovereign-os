@@ -3,6 +3,7 @@
 //! Enforces fixed-width, big-endian binary frame layouts with domain-separated
 //! BLAKE3 integrity checksums and strict payload bounds.
 
+use crate::bounded_input::read_payload;
 use std::io::{Read, Write};
 
 pub const WIRE_MAGIC: &[u8; 8] = b"SOVWIRE1";
@@ -199,16 +200,14 @@ impl WireFrame {
             .map_err(|e| WireError::IoError(e.to_string()))?;
         let payload_len = u64::from_be_bytes(len_buf);
 
-        if payload_len > max_payload_bytes {
+        if payload_len > max_payload_bytes.min(64 * 1024 * 1024) {
             return Err(WireError::PayloadLengthExceeded {
                 length: payload_len,
                 max: max_payload_bytes,
             });
         }
 
-        let mut payload = vec![0u8; payload_len as usize];
-        reader
-            .read_exact(&mut payload)
+        let payload = read_payload(&mut reader, payload_len as usize)
             .map_err(|e| WireError::IoError(e.to_string()))?;
 
         let mut checksum = [0u8; 32];

@@ -2,7 +2,7 @@
 //!
 //! Validates acceptance criteria B012-001 through B012-007.
 
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
 use beta001_harness::dispatch::{
@@ -14,13 +14,13 @@ use beta001_harness::service::client::{AuthenticatedClientContext, ClientSanitiz
 use beta001_harness::service::evidence::ServiceEvidencePackage;
 use beta001_harness::service::inference::{InferenceGatewayAdapter, RecordedTransportOutcome};
 use beta001_harness::service_contract::{
-    ApprovalReceiptId, DispatchState, ExecutionRequest, ProposalRequest, ProposedOperation,
-    SchemaVersionV1, SessionId, Sha256Digest, UserId,
+    ApprovalReceiptId, DispatchState, ExecutionId, ExecutionRequest, ProposalRequest,
+    ProposedOperation, SchemaVersionV1, SessionId, Sha256Digest, UserId,
 };
 use beta001_harness::state::{StateMutation, StateTree};
 
 fn create_valid_evidence_package() -> ServiceEvidencePackage {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_dispatch_test".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_dispatch_100".to_string()).unwrap(),
@@ -52,6 +52,7 @@ fn create_valid_evidence_package() -> ServiceEvidencePackage {
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_peer_1".to_string(),
+        intended_caller: "agent_runner_1".to_string(),
         approval_level: ApprovalLevel::Peer,
         timestamp: "2026-08-24T02:05:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -69,6 +70,17 @@ fn create_valid_evidence_package() -> ServiceEvidencePackage {
         signature: "caller_sig_xyz".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature =
+        support_scan::sign("execution-v1", &(&exec_req, &receipt, &signed_proposal));
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &receipt)
         .unwrap();
@@ -90,6 +102,7 @@ fn create_valid_evidence_package() -> ServiceEvidencePackage {
         prop_res,
         risk_ctx,
         receipt,
+        exec_req,
         exec_res,
         vec![inf],
         now,
@@ -149,6 +162,7 @@ fn test_b012_002_invalid_pre_dispatch_triad_rejected() {
         package.proposal_response,
         package.risk_context,
         package.approval_receipt,
+        package.execution_request,
         package.execution_response,
         package.inference_records,
         package.closed_timestamp,
@@ -257,3 +271,137 @@ fn test_b012_007_worker_execution_purity() {
     assert_eq!(tree.len(), 0);
     assert_eq!(tree.revision(), 0);
 }
+
+fn sign_request(package: &mut ServiceEvidencePackage) {
+    let gate = ProposalAdmissionGate::new();
+    let ingress = &package.sanitized_ingress.original_request;
+    let id = gate.admit_proposal(ingress).unwrap().proposal_id;
+    let (proposal, _) = gate.get_admitted(id.as_str()).unwrap();
+    package.execution_request.signature.clear();
+    package.execution_request.signature = support_scan::sign(
+        "execution-v1",
+        &(
+            &package.execution_request,
+            &package.approval_receipt,
+            &proposal,
+        ),
+    );
+}
+
+/// Seals the package again, as anyone can, so that only the authorization can object.
+fn reseal(package: &mut ServiceEvidencePackage) {
+    package.package_digest = ServiceEvidencePackage::derive_package_digest(
+        &package.sanitized_ingress,
+        &package.proposal_response,
+        &package.risk_context,
+        &package.approval_receipt,
+        &package.execution_request,
+        &package.execution_response,
+        &package.inference_records,
+        &package.closed_timestamp,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_made_up_execution_claim_is_not_dispatched() {
+    type Change = fn(&mut ServiceEvidencePackage);
+    let changes: [(&str, Change); 7] = [
+        ("new execution id", |p| {
+            p.execution_response.execution_id =
+                ExecutionId::new("exe_made_up_00000000000000".to_string()).unwrap()
+        }),
+        ("unsigned request", |p| {
+            p.execution_request.signature = "00".repeat(64)
+        }),
+        ("other caller, unsigned", |p| {
+            p.execution_request.caller_identity = "someone_else".to_string()
+        }),
+        ("other caller, signed", |p| {
+            p.execution_request.caller_identity = "someone_else".to_string();
+            sign_request(p);
+        }),
+        ("other session, signed", |p| {
+            p.execution_request.session_id = SessionId::new("ses_other_1".to_string()).unwrap();
+            sign_request(p);
+        }),
+        ("other risk", |p| {
+            p.risk_context.risk_level = beta001_harness::risk::RiskLevel::Medium
+        }),
+        ("other time", |p| {
+            p.execution_response.timestamp =
+                Stamp::parse_from_rfc3339("2026-08-24T02:05:00Z").unwrap()
+        }),
+    ];
+    for (name, change) in changes {
+        let mut package = create_valid_evidence_package();
+        change(&mut package);
+        reseal(&mut package);
+        let store = ExecutionReservationStore::new();
+        let result =
+            DeterministicDispatcher::prepare_dispatch(&package, &store, &StateTree::new(), 1);
+        assert!(
+            matches!(result, Err(DispatchError::EvidenceVerificationFailed(_))),
+            "{name}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn a_low_level_approval_does_not_dispatch_a_state_change() {
+    let mut package = create_valid_evidence_package();
+    let gate = ProposalAdmissionGate::new();
+    let ingress = &mut package.sanitized_ingress.original_request;
+    ingress.proposed_operation = ProposedOperation::RequestStateMutation;
+    let proposal = gate.admit_proposal(ingress).unwrap();
+    let (_, risk) = gate.get_admitted(proposal.proposal_id.as_str()).unwrap();
+    package.approval_receipt.proposal_id = proposal.proposal_id.as_str().to_string();
+    package.approval_receipt.risk_context_id = risk.context_id.clone();
+    package.approval_receipt.signature.clear();
+    package.approval_receipt.signature =
+        support_scan::sign("approval-v1", &package.approval_receipt);
+    package.execution_request.proposal_id = proposal.proposal_id.clone();
+    package.execution_response.proposal_id = proposal.proposal_id.clone();
+    package.execution_response.evidence_package_digest = proposal.provenance_digest.clone();
+    package.risk_context = risk;
+    package.proposal_response = proposal;
+    sign_request(&mut package);
+    reseal(&mut package);
+    let store = ExecutionReservationStore::new();
+    let result = DeterministicDispatcher::prepare_dispatch(&package, &store, &StateTree::new(), 1);
+    assert!(
+        matches!(&result, Err(DispatchError::EvidenceVerificationFailed(text)) if text.contains("InsufficientApprovalScope")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn one_approval_dispatches_once_even_if_the_caller_signs_again() {
+    let first = create_valid_evidence_package();
+    let mut second = first.clone();
+    // A later request by the same caller, properly signed and admitted by another gate.
+    second.execution_request.timestamp = Stamp::parse_from_rfc3339("2026-08-24T02:06:00Z").unwrap();
+    sign_request(&mut second);
+    let proposals = ProposalAdmissionGate::new();
+    proposals
+        .admit_proposal(&second.sanitized_ingress.original_request)
+        .unwrap();
+    second.execution_response = ExecutionAdmissionGate::new()
+        .admit_execution(
+            &second.execution_request,
+            &proposals,
+            &second.approval_receipt,
+        )
+        .unwrap();
+    reseal(&mut second);
+    assert_eq!(second.verify_chain(), Ok(()));
+    let store = ExecutionReservationStore::new();
+    let tree = StateTree::new();
+    assert!(DeterministicDispatcher::prepare_dispatch(&first, &store, &tree, 1).is_ok());
+    assert!(matches!(
+        DeterministicDispatcher::prepare_dispatch(&second, &store, &tree, 2),
+        Err(DispatchError::DispatchAlreadyReserved(_))
+    ));
+}
+
+mod support_scan;

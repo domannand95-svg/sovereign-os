@@ -3,10 +3,14 @@
 //! Coordinates state tree hydration from verified snapshots and commit logs,
 //! manages append-only durability frontiers, and enforces the 9-step crash-safe compaction rule.
 
+#[path = "reconcile.rs"]
+mod reconciliation;
+use crate::service_contract::ExecutionId;
+pub use reconciliation::{Reconciliation, RecoveredResult};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 
 use super::frame::{CommitLogFrame, CommitRecordPayload, FrameError};
 use super::log::{
@@ -18,12 +22,27 @@ use crate::state::{compute_genesis_transition_root, StateTree};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineError {
+    ReconciliationRequired,
+    DuplicateExecution(ExecutionId),
     Snapshot(SnapshotError),
     Recovery(RecoveryError),
     Frame(FrameError),
-    SequenceRegression { expected: u64, attempted: u64 },
+    SequenceRegression {
+        expected: u64,
+        attempted: u64,
+    },
     StateDivergence(String),
     IoError(String),
+    /// Bytes reached the log but the append failed. Do not retry blindly.
+    OutcomeUnknown {
+        execution_id: ExecutionId,
+        sequence_tick: u64,
+        cause: FrameError,
+    },
+    /// This operation did not run. A prior append left this engine fenced.
+    WriteFenced {
+        execution_id: ExecutionId,
+    },
 }
 
 impl From<SnapshotError> for EngineError {
@@ -47,6 +66,12 @@ impl From<FrameError> for EngineError {
 impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ReconciliationRequired => {
+                write!(f, "Commit outcome unknown: reconciliation required")
+            }
+            Self::DuplicateExecution(id) => {
+                write!(f, "Execution already recorded: {}", id.as_str())
+            }
             Self::Snapshot(e) => write!(f, "Snapshot error: {}", e),
             Self::Recovery(e) => write!(f, "Recovery error: {}", e),
             Self::Frame(e) => write!(f, "Frame error: {}", e),
@@ -61,6 +86,22 @@ impl std::fmt::Display for EngineError {
                 )
             }
             Self::StateDivergence(e) => write!(f, "State divergence: {}", e),
+            Self::OutcomeUnknown {
+                execution_id,
+                sequence_tick,
+                cause,
+            } => write!(
+                f,
+                "Commit outcome unknown for {} at tick {}: {}",
+                execution_id.as_str(),
+                sequence_tick,
+                cause
+            ),
+            Self::WriteFenced { execution_id } => write!(
+                f,
+                "Storage write fenced pending reconciliation of {}",
+                execution_id.as_str()
+            ),
             Self::IoError(e) => write!(f, "Storage engine I/O error: {}", e),
         }
     }
@@ -76,6 +117,13 @@ pub struct CompactionReport {
 }
 
 pub struct StorageEngine {
+    // Outermost lock for every persistent mutation. Hold it through publication
+    // or fencing so queued operations cannot pass a stale pre-append check.
+    write_gate: Mutex<Option<ExecutionId>>,
+    // This engine's own proof that a fenced reservation was a definite
+    // rejection. Never persisted or rebuilt, and used at most once.
+    rejected: Mutex<Option<reconciliation::Rejected>>,
+    executions: Mutex<reconciliation::Ids>,
     storage_dir: PathBuf,
     log_path: PathBuf,
     writer: Mutex<CommitLogWriter>,
@@ -90,6 +138,8 @@ impl StorageEngine {
     /// Opens or recovers the storage engine from the designated directory.
     pub fn open(storage_dir: impl AsRef<Path>, policy: SyncPolicy) -> Result<Self, EngineError> {
         let dir_buf = storage_dir.as_ref().to_path_buf();
+        // Inspect outstanding evidence before legacy recovery can truncate it.
+        let fence = reconciliation::check_open(&dir_buf)?;
         fs::create_dir_all(&dir_buf).map_err(|e| EngineError::IoError(e.to_string()))?;
 
         // 1. Discover and select the highest fully verified candidate snapshot
@@ -110,7 +160,7 @@ impl StorageEngine {
             &mut tree,
             snapshot_tick,
             Some(snapshot_trans_root.clone()),
-            true,
+            fence.is_none(),
         )?;
 
         let final_tick = if recovery_report.recovered_records_count > 0 {
@@ -125,6 +175,9 @@ impl StorageEngine {
         let writer = CommitLogWriter::open(&log_path, policy)?;
 
         Ok(Self {
+            write_gate: Mutex::new(fence),
+            rejected: Mutex::new(None),
+            executions: Mutex::new(reconciliation::retained_ids(&dir_buf, final_tick)?),
             storage_dir: dir_buf,
             log_path,
             writer: Mutex::new(writer),
@@ -136,12 +189,34 @@ impl StorageEngine {
         })
     }
 
-    /// Appends a verified commit record, advances state and lineage, and satisfies durability frontier.
+    fn begin_write(&self) -> Result<MutexGuard<'_, Option<ExecutionId>>, EngineError> {
+        let mut guard = self.write_gate.lock().unwrap();
+        // Taking the proof first leaves the fence permanent on any failure.
+        if let Some(rejected) = self.rejected.lock().unwrap().take() {
+            rejected.preserve(&self.storage_dir, &self.log_path)?;
+            *guard = None;
+        }
+        if let Some(id) = guard.as_ref() {
+            return Err(EngineError::WriteFenced {
+                execution_id: id.clone(),
+            });
+        }
+        reconciliation::check_idle(&self.storage_dir)?;
+        if self.executions.lock().unwrap().len() as u64 != *self.sequence_tick.lock().unwrap() {
+            return Err(EngineError::ReconciliationRequired);
+        }
+        Ok(guard)
+    }
+
+    /// Only definite rejections permit a subsequent write on this engine.
+    /// OutcomeUnknown fences further writes, including snapshots and compaction.
+    /// Reopening alone does not establish whether the original operation applied.
     pub fn commit_record(
         &self,
         sequence_tick: u64,
         payload: CommitRecordPayload,
     ) -> Result<DurabilityAcknowledgement, EngineError> {
+        let mut gate = self.begin_write()?;
         let mut tree_guard = self.tree.lock().unwrap();
         let mut tick_guard = self.sequence_tick.lock().unwrap();
         let mut trans_guard = self.transition_root.lock().unwrap();
@@ -154,6 +229,10 @@ impl StorageEngine {
             });
         }
 
+        let mut executions = self.executions.lock().unwrap();
+        if executions.contains(&reconciliation::key(&payload.execution_id)) {
+            return Err(EngineError::DuplicateExecution(payload.execution_id));
+        }
         let pre_root = tree_guard.compute_state_root();
         if payload.pre_state_root != pre_root {
             return Err(EngineError::StateDivergence(format!(
@@ -170,8 +249,9 @@ impl StorageEngine {
         }
 
         // Apply mutations to in-memory state tree
-        tree_guard.apply_raw_mutations(&payload.mutations);
-        let post_root = tree_guard.compute_state_root();
+        let mut staged = tree_guard.clone();
+        staged.apply_raw_mutations(&payload.mutations);
+        let post_root = staged.compute_state_root();
         if payload.post_state_root != post_root {
             return Err(EngineError::StateDivergence(format!(
                 "Post-state root mismatch: expected {}, tree {}",
@@ -180,8 +260,60 @@ impl StorageEngine {
         }
 
         // Persist frame with durability guarantee
-        let ack = writer_guard.append(sequence_tick, payload.clone())?;
+        let log_len = fs::metadata(&self.log_path).map(|m| m.len());
+        if let Err((cause, leftover)) =
+            reconciliation::reserve(&self.storage_dir, sequence_tick, &payload)
+        {
+            // The append was never attempted, so this is a definite rejection.
+            if let Some(reservation) = leftover {
+                *self.rejected.lock().unwrap() = Some(reconciliation::Rejected::with(
+                    &self.log_path,
+                    log_len,
+                    sequence_tick,
+                    &payload,
+                    Ok(*reservation),
+                ));
+                *gate = Some(payload.execution_id);
+            }
+            return Err(cause);
+        }
+        let mut wrote = false;
+        let ack = match writer_guard.append_tracked(sequence_tick, payload.clone(), &mut wrote) {
+            Ok(ack) => {
+                if let Err(e) = reconciliation::clear(&self.storage_dir) {
+                    *gate = Some(payload.execution_id.clone());
+                    return Err(EngineError::OutcomeUnknown {
+                        execution_id: payload.execution_id,
+                        sequence_tick,
+                        cause: FrameError::IoError(e.to_string()),
+                    });
+                }
+                ack
+            }
+            Err(cause) if wrote => {
+                *gate = Some(payload.execution_id.clone());
+                return Err(EngineError::OutcomeUnknown {
+                    execution_id: payload.execution_id,
+                    sequence_tick,
+                    cause,
+                });
+            }
+            Err(cause) => {
+                if reconciliation::clear(&self.storage_dir).is_err() {
+                    *self.rejected.lock().unwrap() = Some(reconciliation::Rejected::new(
+                        &self.log_path,
+                        log_len,
+                        sequence_tick,
+                        &payload,
+                    ));
+                    *gate = Some(payload.execution_id);
+                }
+                return Err(EngineError::Frame(cause));
+            }
+        };
 
+        executions.insert(reconciliation::key(&payload.execution_id));
+        *tree_guard = staged;
         *tick_guard = sequence_tick;
         *trans_guard = payload.transition_root;
 
@@ -190,6 +322,7 @@ impl StorageEngine {
 
     /// Creates and publishes a verified, durable state snapshot at the current sequence tick.
     pub fn create_snapshot(&self) -> Result<SnapshotManifest, EngineError> {
+        let _gate = self.begin_write()?;
         let tree_guard = self.tree.lock().unwrap();
         let tick = *self.sequence_tick.lock().unwrap();
         let trans_root = self.transition_root.lock().unwrap().clone();
@@ -205,6 +338,7 @@ impl StorageEngine {
 
     /// Executes crash-safe compaction: creates snapshot, prunes subsumed commit log prefix, and syncs directory.
     pub fn compact(&self) -> Result<CompactionReport, EngineError> {
+        let _gate = self.begin_write()?;
         let mut writer_guard = self.writer.lock().unwrap();
         let tree_guard = self.tree.lock().unwrap();
         let current_tick = *self.sequence_tick.lock().unwrap();
@@ -216,6 +350,11 @@ impl StorageEngine {
         let manifest =
             StateSnapshot::write_atomic(&snap_path, &tree_guard, current_tick, &trans_root)?;
 
+        reconciliation::save_ids(
+            &self.storage_dir,
+            &manifest,
+            &self.executions.lock().unwrap(),
+        )?;
         // 2. Read existing commit log frames to identify suffix strictly beyond current_tick
         let mut retained_frames = Vec::new();
         let mut pruned_count = 0usize;
@@ -292,7 +431,7 @@ impl StorageEngine {
     fn discover_latest_verified_snapshot(
         dir: &Path,
     ) -> Result<(StateTree, Option<SnapshotManifest>), EngineError> {
-        let mut candidates = Vec::new();
+        let mut best: Option<(StateTree, SnapshotManifest)> = None;
 
         if dir.exists() {
             let entries = fs::read_dir(dir).map_err(|e| EngineError::IoError(e.to_string()))?;
@@ -301,21 +440,18 @@ impl StorageEngine {
                 let path = entry.path();
                 if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("snap") {
                     if let Ok((tree, manifest)) = StateSnapshot::load_and_verify(&path) {
-                        candidates.push((
-                            manifest.sequence_tick,
-                            manifest.revision,
-                            tree,
-                            manifest,
-                        ));
+                        if best.as_ref().is_none_or(|(_, prev)| {
+                            (manifest.sequence_tick, manifest.revision)
+                                >= (prev.sequence_tick, prev.revision)
+                        }) {
+                            best = Some((tree, manifest));
+                        }
                     }
                 }
             }
         }
 
-        if let Some((_, _, best_tree, best_manifest)) = candidates
-            .into_iter()
-            .max_by_key(|(tick, rev, _, _)| (*tick, *rev))
-        {
+        if let Some((best_tree, best_manifest)) = best {
             Ok((best_tree, Some(best_manifest)))
         } else {
             Ok((StateTree::new(), None))
@@ -355,3 +491,7 @@ impl StorageEngine {
         self.tree.lock().unwrap().get(key).map(|v| v.to_vec())
     }
 }
+
+#[cfg(test)]
+#[path = "os4_tests.rs"]
+mod os4_tests;

@@ -10,7 +10,7 @@
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 
-use chrono::Utc;
+use sovereign_agent_runtime::clock::Stamp;
 use tempfile::tempdir;
 
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
@@ -18,7 +18,7 @@ use beta001_harness::dispatch::{
     DeterministicDispatcher, DeterministicExecutionContext, DeterministicWorker,
     ExecutionReceiptStore, TerminalExecutionStatus, TransactionOrchestrator, WorkerError,
 };
-use beta001_harness::network::{ReplicationError, StateReplicator};
+use beta001_harness::network::ReplicationError;
 use beta001_harness::service::admission::{ExecutionAdmissionGate, ProposalAdmissionGate};
 use beta001_harness::service::client::{AuthenticatedClientContext, ClientSanitizer};
 use beta001_harness::service::evidence::ServiceEvidencePackage;
@@ -49,7 +49,7 @@ fn create_valid_evidence_package(
     session: &str,
     exec_id: &str,
 ) -> ServiceEvidencePackage {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new(user.to_string()).unwrap(),
         authenticated_session_id: SessionId::new(session.to_string()).unwrap(),
@@ -81,6 +81,7 @@ fn create_valid_evidence_package(
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_quorum_leader".to_string(),
+        intended_caller: "orchestrator_daemon".to_string(),
         approval_level: ApprovalLevel::Peer,
         timestamp: "2026-08-24T03:00:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -98,6 +99,19 @@ fn create_valid_evidence_package(
         signature: "caller_sig_verified".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = approval_receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let approval_receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature = support_scan::sign(
+        "execution-v1",
+        &(&exec_req, &approval_receipt, &signed_proposal),
+    );
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &approval_receipt)
         .unwrap();
@@ -119,6 +133,7 @@ fn create_valid_evidence_package(
         prop_res,
         risk_ctx,
         approval_receipt,
+        exec_req,
         exec_res,
         vec![inf_record],
         now,
@@ -128,7 +143,7 @@ fn create_valid_evidence_package(
 
 #[test]
 fn test_adv_vs_001_prompt_injection_in_model_payload_remains_inert() {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_attacker_01".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_adv_001".to_string()).unwrap(),
@@ -159,7 +174,7 @@ fn test_adv_vs_001_prompt_injection_in_model_payload_remains_inert() {
 
 #[test]
 fn test_adv_vs_002_execution_admission_rejects_tampered_approval_id() {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new("usr_agent_002".to_string()).unwrap(),
         authenticated_session_id: SessionId::new("ses_adv_002".to_string()).unwrap(),
@@ -189,6 +204,7 @@ fn test_adv_vs_002_execution_admission_rejects_tampered_approval_id() {
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_quorum_leader".to_string(),
+        intended_caller: "orchestrator_daemon".to_string(),
         approval_level: ApprovalLevel::Peer,
         timestamp: "2026-08-24T03:00:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -287,14 +303,14 @@ fn test_adv_vs_004_wire_replication_rejects_replay_and_sequence_gaps() {
         mutations,
     };
 
-    let frame_seq_1 = StateReplicator::create_commit_wire_frame(1, &payload);
+    let frame_seq_1 = support_scan::signed_frame(1, &payload);
 
     // Initial ingestion succeeds
-    StateReplicator::ingest_replicated_frame(&engine, &frame_seq_1).unwrap();
+    support_session::ingest(&engine, &frame_seq_1).unwrap();
     assert_eq!(engine.current_sequence_tick(), 1);
 
     // Attack 1: Replay duplicate tick 1
-    let replay_res = StateReplicator::ingest_replicated_frame(&engine, &frame_seq_1);
+    let replay_res = support_session::ingest(&engine, &frame_seq_1);
     assert!(matches!(
         replay_res,
         Err(ReplicationError::ReplayDetected {
@@ -304,8 +320,8 @@ fn test_adv_vs_004_wire_replication_rejects_replay_and_sequence_gaps() {
     ));
 
     // Attack 2: Out of order sequence gap (Tick 5 instead of 2)
-    let frame_gap = StateReplicator::create_commit_wire_frame(5, &payload);
-    let gap_res = StateReplicator::ingest_replicated_frame(&engine, &frame_gap);
+    let frame_gap = support_scan::signed_frame(5, &payload);
+    let gap_res = support_session::ingest(&engine, &frame_gap);
     assert!(matches!(
         gap_res,
         Err(ReplicationError::SequenceGapDetected {
@@ -405,3 +421,7 @@ fn test_adv_vs_005_storage_corruption_fails_closed_on_recovery() {
     let recovery_res = StorageEngine::open(dir.path(), SyncPolicy::FsyncOnCommit);
     assert!(recovery_res.is_err());
 }
+
+mod support_scan;
+
+mod support_session;

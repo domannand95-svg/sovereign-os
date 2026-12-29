@@ -1,3 +1,5 @@
+mod bounded_input;
+
 pub mod adapter;
 pub mod agent;
 pub mod containment;
