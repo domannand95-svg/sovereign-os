@@ -24,11 +24,11 @@ pub use encoding::{
     CAPABILITY_PAYLOAD_SCHEMA_VERSION_V1, REGISTRY_EDGE_MAGIC_V2, REGISTRY_ENCODING_VERSION_V2,
     REGISTRY_NODE_MAGIC_V2,
 };
-pub use error::RegistryError;
+pub use error::{RegistryError, RegistryLimitKind};
 pub use governing_policy_resolution::{
     GoverningPolicyAuthority, PolicyAuthorizationOutcome, PolicyStateRef, ResolvedGoverningPolicy,
 };
-pub use graph::{RegistryBootstrapConfig, RegistryGraph};
+pub use graph::{RegistryBootstrapConfig, RegistryGraph, RegistryLimits, RegistryLimitsError};
 pub use identity::{
     IdentityId, IdentityKind, IdentityRecord, LineageRecord, LineageRoot,
     IDENTITY_ENCODING_VERSION, LINEAGE_ENCODING_VERSION, MAX_IDENTITY_DESCRIPTOR_LEN,

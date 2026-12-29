@@ -482,10 +482,25 @@ pub fn evaluate_admission<A: EvidenceAdmissionAuthority>(
         }
         RecordKind::Dispute => evaluate_dispute(candidate, authority, state_ref)?,
         RecordKind::Disposition => evaluate_disposition(candidate, authority, state_ref)?,
-        RecordKind::Objective | RecordKind::Source => {}
+        RecordKind::Objective => evaluate_objective(candidate)?,
+        RecordKind::Source => evaluate_source(candidate)?,
     }
 
     Ok(EvidenceAdmissionResult::Admissible)
+}
+
+fn evaluate_objective(candidate: &EvidenceRecord) -> Result<(), EvidenceAdmissionError> {
+    candidate
+        .decode_objective_payload()
+        .map_err(map_payload_error)?;
+    Ok(())
+}
+
+fn evaluate_source(candidate: &EvidenceRecord) -> Result<(), EvidenceAdmissionError> {
+    candidate
+        .decode_source_payload()
+        .map_err(map_payload_error)?;
+    Ok(())
 }
 
 fn evaluate_claim<A: EvidenceAdmissionAuthority>(
@@ -1298,7 +1313,7 @@ mod tests {
             subject_id,
             identity(seed.wrapping_add(1)),
             parent_ids,
-            vec![seed],
+            crate::tests::valid_payload(kind),
         )
         .expect("test record must be valid")
     }
@@ -1499,19 +1514,34 @@ mod tests {
     }
 
     #[test]
+    fn os10_admission_rejects_invalid_typed_content_for_every_kind() {
+        let state = TestStateRef(1);
+        let authority = TestAuthority::new(state.clone());
+        let mut failures = Vec::new();
+        for kind in crate::tests::KINDS {
+            for (case, bytes) in crate::tests::invalid_payloads(kind).into_iter().enumerate() {
+                let candidate = crate::tests::unchecked_record(kind, bytes);
+                let before = candidate.encode();
+                let result = evaluate_admission(&candidate, &authority, &state);
+                assert_eq!(candidate.encode(), before);
+                if result != Err(EvidenceAdmissionError::MalformedCandidatePayload) {
+                    failures.push((kind, case, result));
+                }
+            }
+            println!("admission {kind:?}: semantic, trailing, truncated, nonempty bytes checked independently");
+        }
+        assert!(
+            failures.is_empty(),
+            "wrong admission outcomes: {failures:?}"
+        );
+    }
+
+    #[test]
     fn malformed_typed_candidate_payload_fails_closed() {
         let state = TestStateRef(1);
         let authority = TestAuthority::new(state.clone());
 
-        let candidate = EvidenceRecord::new(
-            RecordKind::ReviewerFinding,
-            identity(80),
-            identity(81),
-            identity(82),
-            vec![],
-            vec![0x01],
-        )
-        .unwrap();
+        let candidate = crate::tests::unchecked_record(RecordKind::ReviewerFinding, vec![0x01]);
 
         assert_eq!(
             evaluate_admission(&candidate, &authority, &state),
@@ -1759,6 +1789,20 @@ mod tests {
 
         for (kind, candidate) in &candidates {
             let before = candidate.encode();
+            let decoded = EvidenceRecord::decode(&before).unwrap();
+            assert_eq!(&decoded, candidate);
+            assert_eq!(decoded.encode(), before);
+            assert_eq!(
+                evaluate_admission(&decoded, &authority, &state),
+                Ok(EvidenceAdmissionResult::Admissible),
+                "{kind} decoded candidate must be admissible"
+            );
+            assert_eq!(decoded.encode(), before);
+            println!(
+                "valid {kind} id={} bytes={}",
+                decoded.id(),
+                hex::encode(&before)
+            );
 
             assert_eq!(
                 evaluate_admission(candidate, &authority, &state),

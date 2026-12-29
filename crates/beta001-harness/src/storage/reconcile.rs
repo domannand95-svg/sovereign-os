@@ -30,15 +30,41 @@ fn io(e: std::io::Error) -> EngineError {
     EngineError::IoError(e.to_string())
 }
 
+/// Hashes exactly the bytes the file reports as written.
+struct Recorded<W> {
+    file: W,
+    written: blake3::Hasher,
+}
+impl<W: std::io::Write> std::io::Write for Recorded<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let n = self.file.write(data)?;
+        self.written.update(&data[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
 // Reserve the identity before the first possible log write. Never overwrite
 // another attempt. A torn reservation blocks reopening rather than granting it.
-pub(super) fn reserve(dir: &Path, tick: u64, p: &CommitRecordPayload) -> Result<(), EngineError> {
+// The error carries a digest of the reported bytes only when this call created
+// the file and then failed to remove it. A file it did not create has none.
+pub(super) fn reserve(
+    dir: &Path,
+    tick: u64,
+    p: &CommitRecordPayload,
+) -> Result<(), (EngineError, Option<Box<blake3::Hash>>)> {
     let path = dir.join(PENDING);
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&path)
-        .map_err(io)?;
+        .map_err(|e| (io(e), None))?;
+    let mut file = Recorded {
+        file,
+        written: blake3::Hasher::new(),
+    };
     let frame = CommitLogFrame {
         sequence_tick: tick,
         payload: p.clone(),
@@ -46,18 +72,117 @@ pub(super) fn reserve(dir: &Path, tick: u64, p: &CommitRecordPayload) -> Result<
     };
     let result = (|| -> Result<(), EngineError> {
         frame.write_to(&mut file)?;
-        file.sync_all().map_err(io)?;
+        file.file.sync_all().map_err(io)?;
         StorageEngine::sync_directory(dir).map_err(io)
     })();
-    drop(file);
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
+    let written = file.written.finalize();
+    drop(file.file);
+    result.map_err(|cause| {
+        (
+            cause,
+            fs::remove_file(path).err().map(|_| Box::new(written)),
+        )
+    })
 }
 
 pub(super) fn clear(dir: &Path) -> Result<(), std::io::Error> {
     fs::remove_file(dir.join(PENDING))
+}
+
+fn digest(path: &Path) -> std::io::Result<(u64, blake3::Hash)> {
+    let mut hasher = blake3::Hasher::new();
+    let len = std::io::copy(&mut File::open(path)?, &mut hasher)?;
+    Ok((len, hasher.finalize()))
+}
+
+/// Held only by the engine that created the reservation, whose append either
+/// returned an error with no log byte accepted or was never attempted, and whose
+/// cleanup then failed. A leftover file proves nothing.
+pub(super) struct Rejected {
+    execution_id: ExecutionId,
+    sequence_tick: u64,
+    reservation: std::io::Result<blake3::Hash>,
+    log: std::io::Result<blake3::Hash>,
+}
+
+impl Rejected {
+    /// `log_len` is the length observed before the rejected append.
+    pub(super) fn new(
+        log_path: &Path,
+        log_len: std::io::Result<u64>,
+        sequence_tick: u64,
+        payload: &CommitRecordPayload,
+    ) -> Self {
+        let mut expected = blake3::Hasher::new();
+        let reservation = CommitLogFrame {
+            sequence_tick,
+            payload: payload.clone(),
+            checksum: CommitLogFrame::compute_checksum(sequence_tick, &payload.encode_canonical()),
+        }
+        .write_to(&mut expected)
+        .map(|_| expected.finalize())
+        .map_err(std::io::Error::other);
+        Self::with(log_path, log_len, sequence_tick, payload, reservation)
+    }
+
+    /// `reservation` covers the exact bytes this engine put in the file.
+    pub(super) fn with(
+        log_path: &Path,
+        log_len: std::io::Result<u64>,
+        sequence_tick: u64,
+        payload: &CommitRecordPayload,
+        reservation: std::io::Result<blake3::Hash>,
+    ) -> Self {
+        let log = log_len.and_then(|before| match digest(log_path)? {
+            (len, hash) if len == before => Ok(hash),
+            _ => Err(std::io::Error::other("commit log length changed")),
+        });
+        Self {
+            execution_id: payload.execution_id.clone(),
+            sequence_tick,
+            reservation,
+            log,
+        }
+    }
+
+    /// Call under the write gate. An error means the fence must remain.
+    pub(super) fn preserve(self, dir: &Path, log_path: &Path) -> Result<(), EngineError> {
+        let (id, tick) = (self.execution_id, self.sequence_tick);
+        let keep = || -> std::io::Result<()> {
+            let (reservation, log) = (self.reservation?, self.log?);
+            let pending = dir.join(PENDING);
+            let verify = |path: &Path| {
+                if digest(path)?.1 != reservation {
+                    return Err(std::io::Error::other("reservation changed"));
+                }
+                if digest(log_path)?.1 != log {
+                    return Err(std::io::Error::other("commit log changed"));
+                }
+                Ok(())
+            };
+            verify(&pending)?;
+            // A hard link refuses an existing name, so earlier evidence stays.
+            let name = format!("commit.rejected-{tick:020}-{}", reservation.to_hex());
+            let mut n = 0_u64;
+            let kept = loop {
+                let path = dir.join(format!("{name}.{n}"));
+                match fs::hard_link(&pending, &path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                    result => break result.map(|()| path)?,
+                }
+            };
+            StorageEngine::sync_directory(dir)?;
+            verify(&kept)?;
+            verify(&pending)?;
+            fs::remove_file(pending)
+        };
+        keep().map_err(|e| {
+            EngineError::IoError(format!(
+                "Rejected reservation for {} not preserved, writes remain fenced: {e}",
+                id.as_str()
+            ))
+        })
+    }
 }
 
 fn read_frame(reader: &mut BufReader<File>) -> Option<CommitLogFrame> {
@@ -300,3 +425,9 @@ fn inspect(dir: &Path, tick: u64, expected: &CommitRecordPayload) -> Option<Reco
     }
     result
 }
+
+#[cfg(test)]
+#[path = "test_pending_io.rs"]
+pub(super) mod test_pending_io;
+#[cfg(test)]
+use test_pending_io::fs;
