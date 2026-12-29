@@ -56,7 +56,12 @@ fn boot_apply_persist_restart_reconstructs_identical_state() {
     let root_caid = root_node.caid();
     let root_payload = RegistryLedgerSync::serialize_node(&root_node);
 
-    let mut first_boot = SovereignEngine::boot(&config, LsnMapper).unwrap();
+    let mut first_boot = SovereignEngine::boot(
+        &config,
+        LsnMapper,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    )
+    .unwrap();
     assert_eq!(first_boot.final_lsn(), None);
     let first_receipt = first_boot
         .submit_directive(
@@ -72,7 +77,12 @@ fn boot_apply_persist_restart_reconstructs_identical_state() {
 
     drop(first_boot);
 
-    let mut second_boot = SovereignEngine::boot(&config, LsnMapper).unwrap();
+    let mut second_boot = SovereignEngine::boot(
+        &config,
+        LsnMapper,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    )
+    .unwrap();
     assert_eq!(second_boot.final_lsn(), Some(Lsn(0)));
     assert!(second_boot.registry().contains(&root_caid));
     assert_eq!(
@@ -102,7 +112,12 @@ fn boot_apply_persist_restart_reconstructs_identical_state() {
 
     drop(second_boot);
 
-    let final_boot = SovereignEngine::boot(&config, LsnMapper).unwrap();
+    let final_boot = SovereignEngine::boot(
+        &config,
+        LsnMapper,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    )
+    .unwrap();
     assert_eq!(final_boot.final_lsn(), Some(Lsn(1)));
     assert!(final_boot.registry().contains(&root_caid));
     assert!(final_boot.registry().contains(&child_caid));
@@ -139,7 +154,12 @@ fn denied_directive_remains_absent_after_restart() {
     )
     .unwrap();
     let payload = RegistryLedgerSync::serialize_node(&node);
-    let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+    let mut engine = SovereignEngine::boot(
+        &config,
+        LsnMapper,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    )
+    .unwrap();
     let empty_root = compute_state_root(engine.state());
 
     let error = engine
@@ -148,7 +168,12 @@ fn denied_directive_remains_absent_after_restart() {
     assert_eq!(error, DirectiveError::Denied(PolicyDenial::EventTypeDenied));
     drop(engine);
 
-    let restarted = SovereignEngine::boot(&config, LsnMapper).unwrap();
+    let restarted = SovereignEngine::boot(
+        &config,
+        LsnMapper,
+        sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+    )
+    .unwrap();
     assert_eq!(restarted.final_lsn(), None);
     assert!(restarted.registry().is_empty());
     assert_eq!(compute_state_root(restarted.state()), empty_root);
@@ -219,7 +244,12 @@ fn interrupted_publication_exposes_only_previous_or_complete_state() {
         .unwrap();
         let child_caid = child.caid();
 
-        let mut engine = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let mut engine = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         engine
             .submit_directive(
                 &policy,
@@ -242,7 +272,12 @@ fn interrupted_publication_exposes_only_previous_or_complete_state() {
             .unwrap();
         assert!(!status.success(), "worker did not crash at {stage}");
 
-        let restarted = SovereignEngine::boot(&config, LsnMapper).unwrap();
+        let restarted = SovereignEngine::boot(
+            &config,
+            LsnMapper,
+            sovereign_registry::RegistryLimits::new(16, 32, 8, 512, 512).unwrap(),
+        )
+        .unwrap();
         assert!(restarted.registry().contains(&root_caid));
         if should_commit {
             assert_eq!(restarted.final_lsn(), Some(Lsn(1)));
