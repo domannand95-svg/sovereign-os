@@ -1,5 +1,5 @@
-use chrono::Utc;
 use serde::Serialize;
+use sovereign_agent_runtime::clock::Stamp;
 
 // =====================================================================
 // 1. DELEGATION EVALUATION DOMAIN TYPES & CONTRACT
@@ -52,7 +52,7 @@ impl DelegationEvaluator for StandardDelegationEvaluator {
         is_conflict: bool,
         requires_review: bool,
     ) -> DelegationEvaluationResult {
-        let evaluated_at = Utc::now().to_rfc3339();
+        let evaluated_at = Stamp::now().to_rfc3339();
         let eval_id = format!("eval_{}", evaluated_at);
 
         // 1. Fail closed on missing evidence (TC-AGENT-EVAL-004)

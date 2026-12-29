@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn unresolved_caid_fails_closed() {
-        let graph = RegistryGraph::default();
+        let graph = RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
         let unknown_caid = Caid([0x40; 32]);
 
         assert_eq!(
@@ -189,7 +189,8 @@ mod tests {
 
     #[test]
     fn matching_object_class_is_admissible() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let caid = insert_v2_node(&mut graph, ObjectClass::Dataset, 0x51);
 
@@ -201,7 +202,8 @@ mod tests {
 
     #[test]
     fn same_width_wrong_object_class_fails_closed() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let caid = insert_v2_node(&mut graph, ObjectClass::Policy, 0x61);
 
@@ -219,7 +221,8 @@ mod tests {
 
     #[test]
     fn legacy_node_is_not_silently_assigned_a_v2_object_class() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let node = RegistryNode::new(RegistryNodeType::Capability, vec![0x71], vec![]).unwrap();
 
@@ -232,7 +235,8 @@ mod tests {
 
     #[test]
     fn legacy_governed_reference_fails_when_object_class_is_unavailable() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let node = RegistryNode::new(RegistryNodeType::Capability, vec![0x72], vec![]).unwrap();
 
@@ -247,7 +251,8 @@ mod tests {
 
     #[test]
     fn capability_reference_accepts_admitted_legacy_v1_object() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let node = RegistryNode::new(RegistryNodeType::Capability, vec![0x81], vec![]).unwrap();
         let caid = node.caid();
@@ -259,7 +264,8 @@ mod tests {
 
     #[test]
     fn capability_reference_accepts_admitted_v2_object() {
-        let mut graph = RegistryGraph::default();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let legacy_parent =
             RegistryNode::new(RegistryNodeType::Capability, vec![0x82], vec![]).unwrap();
@@ -277,7 +283,7 @@ mod tests {
 
     #[test]
     fn capability_reference_rejects_unresolved_caid() {
-        let graph = RegistryGraph::default();
+        let graph = RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
         let caid = Caid([0x84; 32]);
 
         assert_eq!(
@@ -296,7 +302,7 @@ mod tests {
             None,
         );
 
-        let graph = RegistryGraph::default();
+        let graph = RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         assert_eq!(validate_capability_references(&graph, &payload), Ok(()));
     }
@@ -350,7 +356,7 @@ mod tests {
             ),
         ];
 
-        let graph = RegistryGraph::default();
+        let graph = RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         for payload in cases {
             assert_eq!(

@@ -3,7 +3,7 @@
 use crate::record::{
     EventRecord, PAYLOAD_LEN_OFFSET, PAYLOAD_OFFSET, RECORD_CHECKSUM_LEN, RECORD_HEADER_LEN,
 };
-use crate::scan::enumerate_segments_strict;
+use crate::scan::{enumerate_segments_strict, SegmentWalk};
 use crate::{
     domain_integration::{LedgerEventMapper, LedgerStateTransition, LedgerTransitionError},
     LedgerConfig, LedgerError, Lsn,
@@ -59,6 +59,15 @@ where
         records: &mut ReplayIterator,
         vector: &mut StateVector,
     ) -> Result<ReplaySummary, ReplayError<M::Error>> {
+        self.replay_through(records, vector, None)
+    }
+
+    pub(crate) fn replay_through(
+        &self,
+        records: &mut ReplayIterator,
+        vector: &mut StateVector,
+        stop: Option<Lsn>,
+    ) -> Result<ReplaySummary, ReplayError<M::Error>> {
         let mut records_applied = 0;
         let mut final_lsn = None;
 
@@ -74,6 +83,9 @@ where
 
             final_lsn = Some(record.lsn);
             records_applied += 1;
+            if stop == final_lsn {
+                break;
+            }
         }
 
         Ok(ReplaySummary {
@@ -83,11 +95,40 @@ where
     }
 }
 
+/// Where an iterator finds its next segment.
+enum SegmentSource {
+    /// Every path listed up front. The public listed constructors use this.
+    Listed {
+        paths: Vec<(Lsn, PathBuf)>,
+        current: usize,
+    },
+    /// One expected name at a time. Recovery uses this.
+    Canonical(SegmentWalk),
+}
+
+impl SegmentSource {
+    fn is_exhausted(&self) -> bool {
+        match self {
+            Self::Listed { paths, current } => *current >= paths.len(),
+            Self::Canonical(walk) => walk.remaining() == 0,
+        }
+    }
+
+    fn finish_segment(&mut self, was_empty: bool) -> Result<(), LedgerError> {
+        match self {
+            Self::Listed { current, .. } => {
+                *current += 1;
+                Ok(())
+            }
+            Self::Canonical(walk) => walk.finish_segment(was_empty),
+        }
+    }
+}
+
 pub struct ReplayIterator {
     config: LedgerConfig,
-    segment_paths: Vec<(Lsn, PathBuf)>,
-    current_segment_idx: usize,
-    current_segment_bytes: Vec<u8>,
+    source: SegmentSource,
+    current_segment_bytes: crate::segment_buffer::SegmentBuffer,
     offset: usize,
     expected_lsn: Lsn,
     terminated: bool,
@@ -96,6 +137,8 @@ pub struct ReplayIterator {
 impl ReplayIterator {
     pub fn bootstrap(config: LedgerConfig, start_from: Lsn) -> Result<Self, LedgerError> {
         config.validate()?;
+        let current_segment_bytes =
+            crate::segment_buffer::SegmentBuffer::new(config.max_segment_size)?;
 
         let mut segment_paths = Vec::new();
 
@@ -117,9 +160,11 @@ impl ReplayIterator {
 
         let mut replay = Self {
             config,
-            segment_paths,
-            current_segment_idx: 0,
-            current_segment_bytes: Vec::new(),
+            source: SegmentSource::Listed {
+                paths: segment_paths,
+                current: 0,
+            },
+            current_segment_bytes,
             offset: 0,
             expected_lsn: start_from,
             terminated: false,
@@ -127,6 +172,70 @@ impl ReplayIterator {
 
         replay.load_current_segment()?;
 
+        Ok(replay)
+    }
+
+    /// Replays from LSN 0, visiting segments by canonical name instead of
+    /// listing every path first. Recovery uses this.
+    ///
+    /// This is public so the engine can call it. `doc(hidden)` does not make it
+    /// private, so this is its contract:
+    ///
+    /// - It checks the configuration and segment allowance, counts the segments
+    ///   once, then loads the first. A missing storage root is an error.
+    /// - Segment names must be canonical. An entry that claims a segment name
+    ///   but cannot be classified is refused.
+    /// - It does not run tail discovery. From that count until the iterator is
+    ///   exhausted or dropped, the folder's entries, the segments and the
+    ///   trusted history must not change. The listing must return each entry
+    ///   once, a canonical name must reach only its own entry, and successful
+    ///   metadata calls must classify an entry consistently.
+    /// - It may return records before it finds an invalid layout.
+    /// - Returning the last record is not completion. The next call attempts
+    ///   completion, and can fail on another segment, a lookup, a load or the
+    ///   final trusted-history count. Only `None` with no earlier error means
+    ///   the replay is complete.
+    /// - Any error is terminal. Later calls return `None`, which then does not
+    ///   mean success.
+    /// - After an error, or if the caller stops early, it must discard
+    ///   everything it built from the records.
+    #[doc(hidden)]
+    pub fn bootstrap_canonical(config: LedgerConfig) -> Result<Self, LedgerError> {
+        config.validate()?;
+        let current_segment_bytes =
+            crate::segment_buffer::SegmentBuffer::new(config.max_segment_size)?;
+        let walk = SegmentWalk::census(&config)?;
+        Self::start_walk(config, current_segment_bytes, walk)
+    }
+
+    /// Canonical counterpart of [`Self::from_checkpoint_lsn`] for recovery.
+    pub(crate) fn from_checkpoint_canonical(
+        config: LedgerConfig,
+        checkpoint_lsn: Lsn,
+    ) -> Result<Self, LedgerError> {
+        config.validate()?;
+        let current_segment_bytes =
+            crate::segment_buffer::SegmentBuffer::new(config.max_segment_size)?;
+        let target_lsn = checkpoint_lsn.next()?;
+        let walk = SegmentWalk::census_or_empty(&config)?;
+        Self::start_walk(config, current_segment_bytes, walk)?
+            .position_after(checkpoint_lsn, target_lsn)
+    }
+
+    fn start_walk(
+        config: LedgerConfig,
+        current_segment_bytes: crate::segment_buffer::SegmentBuffer,
+        walk: SegmentWalk,
+    ) -> Result<Self, LedgerError> {
+        let mut replay = Self {
+            config,
+            source: SegmentSource::Canonical(walk),
+            current_segment_bytes,
+            offset: 0,
+            expected_lsn: Lsn(0),
+            terminated: false,
+        };
+        replay.load_current_segment()?;
         Ok(replay)
     }
 
@@ -140,23 +249,31 @@ impl ReplayIterator {
         checkpoint_lsn: Lsn,
     ) -> Result<Self, LedgerError> {
         config.validate()?;
+        let current_segment_bytes =
+            crate::segment_buffer::SegmentBuffer::new(config.max_segment_size)?;
         let target_lsn = checkpoint_lsn.next()?;
         let segment_paths = enumerate_segments_strict(&config)?;
 
         let mut replay = Self {
             config,
-            segment_paths,
-            current_segment_idx: 0,
-            current_segment_bytes: Vec::new(),
+            source: SegmentSource::Listed {
+                paths: segment_paths,
+                current: 0,
+            },
+            current_segment_bytes,
             offset: 0,
             expected_lsn: Lsn(0),
             terminated: false,
         };
         replay.load_current_segment()?;
+        replay.position_after(checkpoint_lsn, target_lsn)
+    }
 
+    /// Validates through the checkpoint and stops before the target record.
+    fn position_after(mut self, checkpoint_lsn: Lsn, target_lsn: Lsn) -> Result<Self, LedgerError> {
         let mut last_seen = None;
 
-        while let Some(record_result) = replay.next_record() {
+        while let Some(record_result) = self.next_record() {
             let (record_lsn, encoded_len) = {
                 let record = record_result?;
                 (record.lsn, record.encoded_len())
@@ -164,13 +281,13 @@ impl ReplayIterator {
             last_seen = Some(record_lsn);
 
             if record_lsn == target_lsn {
-                replay.offset = replay
+                self.offset = self
                     .offset
                     .checked_sub(encoded_len)
                     .ok_or(LedgerError::SegmentCorrupted)?;
-                replay.expected_lsn = target_lsn;
-                replay.terminated = false;
-                return Ok(replay);
+                self.expected_lsn = target_lsn;
+                self.terminated = false;
+                return Ok(self);
             }
 
             if record_lsn > target_lsn {
@@ -179,20 +296,26 @@ impl ReplayIterator {
         }
 
         if last_seen == Some(checkpoint_lsn) {
-            return Ok(replay);
+            return Ok(self);
         }
 
         Err(LedgerError::LsnSequenceGap)
     }
 
     fn load_current_segment(&mut self) -> Result<(), LedgerError> {
-        if self.current_segment_idx >= self.segment_paths.len() {
-            self.current_segment_bytes.clear();
+        if self.source.is_exhausted() {
             return Ok(());
         }
 
-        let path = &self.segment_paths[self.current_segment_idx].1;
-        self.current_segment_bytes = fs::read(path).map_err(|_| LedgerError::SegmentCorrupted)?;
+        match &self.source {
+            SegmentSource::Listed { paths, current } => {
+                self.current_segment_bytes.load(&paths[*current].1)?;
+            }
+            SegmentSource::Canonical(walk) => {
+                let path = walk.locate(&self.config, self.expected_lsn)?;
+                self.current_segment_bytes.load(&path)?;
+            }
+        }
         self.offset = 0;
 
         Ok(())
@@ -204,17 +327,28 @@ impl ReplayIterator {
         }
 
         loop {
-            if self.current_segment_idx >= self.segment_paths.len() {
+            if self.source.is_exhausted() {
                 self.terminated = true;
-                return None;
+                return crate::witness::require_count(&self.config, self.expected_lsn.get())
+                    .err()
+                    .map(Err);
             }
 
             if self.offset >= self.current_segment_bytes.len() {
-                self.current_segment_idx += 1;
-
-                if self.current_segment_idx >= self.segment_paths.len() {
+                // Only the next call establishes exhaustion. Checkpoint positioning
+                // may still rewind the last record returned from this segment.
+                let was_empty = self.current_segment_bytes.is_empty();
+                self.current_segment_bytes.release();
+                if let Err(err) = self.source.finish_segment(was_empty) {
                     self.terminated = true;
-                    return None;
+                    return Some(Err(err));
+                }
+
+                if self.source.is_exhausted() {
+                    self.terminated = true;
+                    return crate::witness::require_count(&self.config, self.expected_lsn.get())
+                        .err()
+                        .map(Err);
                 }
 
                 if let Err(err) = self.load_current_segment() {
@@ -268,6 +402,14 @@ impl ReplayIterator {
                     return Some(Err(LedgerError::LsnSequenceGap));
                 }
 
+                if let Err(e) = crate::witness::verify(
+                    &self.config,
+                    record.lsn,
+                    &self.current_segment_bytes[self.offset..record_end],
+                ) {
+                    self.terminated = true;
+                    return Some(Err(e));
+                }
                 self.offset = record_end;
                 self.expected_lsn = match record.lsn.next() {
                     Ok(next) => next,
@@ -286,6 +428,9 @@ impl ReplayIterator {
         }
     }
 }
+
+#[cfg(test)]
+mod canonical_checks;
 
 #[cfg(test)]
 mod tests {

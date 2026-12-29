@@ -7,7 +7,7 @@ pub mod log;
 pub mod recovery;
 pub mod snapshot;
 
-pub use engine::{CompactionReport, EngineError, StorageEngine};
+pub use engine::{CompactionReport, EngineError, Reconciliation, RecoveredResult, StorageEngine};
 pub use export::{
     ExportError, ExportableSnapshotBundle, SnapshotExporter, VerifiedSnapshotAttestation,
     SNAPSHOT_BUNDLE_DOMAIN_TAG,

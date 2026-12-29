@@ -103,7 +103,7 @@ impl RegistryLedgerSync {
         match record.event_type {
             EventType::RegistryMutation | EventType::CapabilityPromotion => {
                 let node = Self::deserialize_node(record.payload)?;
-                graph.insert_node(node)
+                graph.insert_legacy(node, true)
             }
             _ => Ok(()),
         }
@@ -267,7 +267,8 @@ mod tests {
 
     #[test]
     fn ingest_spurious_record_types_skipped_safely() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let record = EventRecord {
             lsn: Lsn(0),
@@ -282,7 +283,8 @@ mod tests {
 
     #[test]
     fn malformed_registry_payload_fails_closed() {
-        let mut graph = RegistryGraph::new();
+        let mut graph =
+            RegistryGraph::new(crate::RegistryLimits::new(16, 32, 8, 512, 512).unwrap());
 
         let record = EventRecord {
             lsn: Lsn(1),

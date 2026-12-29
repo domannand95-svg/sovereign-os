@@ -3,8 +3,6 @@
 //! Validates the complete pipeline: admission gates, evidence packaging,
 //! deterministic dispatch, transaction isolation, transition lineage, and authority invariance.
 
-use chrono::Utc;
-
 use beta001_harness::approval::{ApprovalLevel, ApprovalReceipt};
 use beta001_harness::dispatch::{
     DeterministicDispatcher, DeterministicExecutionContext, DeterministicWorker, ExecutionOutcome,
@@ -19,13 +17,14 @@ use beta001_harness::service_contract::{
     SchemaVersionV1, SessionId, Sha256Digest, UserId,
 };
 use beta001_harness::state::{compute_genesis_transition_root, StateMutation, StateTree};
+use sovereign_agent_runtime::clock::Stamp;
 
 fn build_governed_evidence_package(
     user_name: &str,
     session_str: &str,
     intent_str: &str,
 ) -> ServiceEvidencePackage {
-    let now = Utc::now();
+    let now = Stamp::now();
     let auth_ctx = AuthenticatedClientContext {
         authenticated_user_id: UserId::new(user_name.to_string()).unwrap(),
         authenticated_session_id: SessionId::new(session_str.to_string()).unwrap(),
@@ -57,6 +56,7 @@ fn build_governed_evidence_package(
         proposal_id: prop_res.proposal_id.as_str().to_string(),
         risk_context_id: risk_ctx.context_id.clone(),
         approver_identity: "governance_quorum_leader".to_string(),
+        intended_caller: "orchestrator_daemon".to_string(),
         approval_level: ApprovalLevel::Peer,
         timestamp: "2026-08-24T03:00:00Z".to_string(),
         expiration_timestamp: "2099-12-31T23:59:59Z".to_string(),
@@ -74,6 +74,17 @@ fn build_governed_evidence_package(
         signature: "caller_sig_verified".to_string(),
         timestamp: now,
     };
+    let mut receipt_to_sign = receipt;
+    receipt_to_sign.signature.clear();
+    receipt_to_sign.signature = support_scan::sign("approval-v1", &receipt_to_sign);
+    let receipt = receipt_to_sign;
+    let mut exec_req = exec_req;
+    exec_req.signature.clear();
+    let (signed_proposal, _) = prop_gate
+        .get_admitted(exec_req.proposal_id.as_str())
+        .unwrap();
+    exec_req.signature =
+        support_scan::sign("execution-v1", &(&exec_req, &receipt, &signed_proposal));
     let exec_res = exec_gate
         .admit_execution(&exec_req, &prop_gate, &receipt)
         .unwrap();
@@ -95,6 +106,7 @@ fn build_governed_evidence_package(
         prop_res,
         risk_ctx,
         receipt,
+        exec_req,
         exec_res,
         vec![inf],
         now,
@@ -307,3 +319,5 @@ fn test_f012_004_worker_panic_fail_closed_and_rollback_integrity() {
     assert_eq!(receipt.initial_state_root, initial_root);
     assert_eq!(receipt.final_state_root, initial_root);
 }
+
+mod support_scan;

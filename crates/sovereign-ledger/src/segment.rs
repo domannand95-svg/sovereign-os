@@ -16,12 +16,30 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// through `std`.
 #[cfg(windows)]
 pub(crate) fn sync_directory(_directory: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    injected_sync_failure()?;
     Ok(())
 }
 
 #[cfg(not(windows))]
 pub(crate) fn sync_directory(directory: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    injected_sync_failure()?;
     File::open(directory).and_then(|handle| handle.sync_all())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the next directory synchronization on this thread fail.
+    pub(crate) static FAIL_NEXT_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn injected_sync_failure() -> std::io::Result<()> {
+    if FAIL_NEXT_SYNC.replace(false) {
+        return Err(std::io::Error::other("injected directory sync failure"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
